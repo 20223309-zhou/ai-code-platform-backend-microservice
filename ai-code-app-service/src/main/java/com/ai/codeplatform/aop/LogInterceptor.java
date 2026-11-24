@@ -6,6 +6,7 @@ import com.ai.codeplatform.annotation.LogRecord;
 import com.ai.codeplatform.common.BaseResponse;
 import com.ai.codeplatform.constant.UserConstant;
 import com.ai.codeplatform.exception.BusinessException;
+import com.ai.codeplatform.ai.AiUsageContext;
 import com.ai.codeplatform.ai.model.entity.SysOperationLog;
 import com.ai.codeplatform.ai.model.entity.User;
 import jakarta.annotation.Resource;
@@ -118,10 +119,13 @@ public class LogInterceptor {
                 // 在流完成时记录日志
                 return flux
                         .doOnComplete(() -> {
+                            applyUsage(logInfo);
                             recordLog(logInfo,startTime);
                             saveLog(logInfo);
                         })
                         .doOnError(error -> {
+                            // 失败时也清一次，避免 ThreadLocal 残留到线程池的下一个任务
+                            AiUsageContext.poll();
                             long duration = System.currentTimeMillis() - startTime;
                             logInfo.setEndTime(LocalDateTime.now());
                             logInfo.setDurationMs((int) duration);
@@ -177,6 +181,28 @@ public class LogInterceptor {
         } catch (AmqpException e) {
             log.error("日志记录生产者生产消息出错");
         }
+    }
+
+    /**
+     * 把本轮 AI 用量附加到日志记录上（随后随 MQ 消息发往 log-service 入库）。
+     */
+    private void applyUsage(SysOperationLog logInfo) {
+        AiUsageContext.Usage usage = AiUsageContext.poll();
+        if (usage == null) {
+            return;
+        }
+        // 客户端强制断开时订阅取消、doOnComplete 不执行，ThreadLocal 可能残留
+        if (usage.appId() != null && !usage.appId().equals(logInfo.getAppId())) {
+            log.debug("用量与请求 appId 不匹配，已丢弃。usage.appId={}, log.appId={}",
+                    usage.appId(), logInfo.getAppId());
+            return;
+        }
+        logInfo.setModelName(usage.modelName());
+        logInfo.setInputTokens(usage.inputTokens());
+        logInfo.setOutputTokens(usage.outputTokens());
+        logInfo.setTotalTokens(usage.totalTokens());
+        logInfo.setModelRounds(usage.modelRounds());
+        logInfo.setUsagePartial(usage.partial());
     }
 
     /**

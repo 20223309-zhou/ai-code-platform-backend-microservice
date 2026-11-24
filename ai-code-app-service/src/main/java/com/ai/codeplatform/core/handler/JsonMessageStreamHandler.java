@@ -7,6 +7,7 @@ import com.ai.codeplatform.ai.model.message.*;
 import com.ai.codeplatform.ai.tools.BaseTool;
 import com.ai.codeplatform.ai.tools.ToolManager;
 import com.ai.codeplatform.ai.AiCodeGeneratorServiceFactory;
+import com.ai.codeplatform.ai.model.entity.ChatHistory;
 import com.ai.codeplatform.ai.model.entity.ChatHistoryOriginal;
 import com.ai.codeplatform.ai.model.entity.User;
 import com.ai.codeplatform.ai.model.enums.ChatHistoryMessageTypeEnum;
@@ -21,6 +22,8 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -35,6 +38,18 @@ public class JsonMessageStreamHandler {
      * 中断标记：写进历史与记忆，让下一轮模型知道自己上一次没写完。
      * 不加这句的话，回放时模型会把半截内容当成完整结果继续往下改。
      */
+    /**
+     * 生成过程中的落库间隔（毫秒）：中断/刷新后能立刻看到断点内容。
+     * 1.5 秒是折中：太短会频繁写库，太长则断点落后太多。
+     */
+    private static final long CHECKPOINT_INTERVAL_MS = 1500;
+
+    /**
+     * 检查点内容的临时尾巴：让人一眼看出这条回复还没写完。
+     * 正常结束时会被最终内容整行覆盖，中断时会被中断标记替换。
+     */
+    private static final String STREAMING_SUFFIX = "\n\n> ⏳ 生成中…";
+
     private static final String INTERRUPT_MARKER = "\n\n> ⏹ 本次生成已被用户中断，以上内容不完整。";
 
     @Resource
@@ -67,6 +82,9 @@ public class JsonMessageStreamHandler {
         Set<String> seenToolNames = new HashSet<>();
         // 服务端主动取消时 Facade 会先发一个中断哨兵，这里置位后按「中断」落库
         AtomicBoolean interrupted = new AtomicBoolean(false);
+        // 检查点那一行 chat_history 的 id：有它之后所有写入都走 update，保证一轮只有一条 AI 消息
+        AtomicReference<Long> displayRowId = new AtomicReference<>();
+        AtomicLong lastCheckpointAt = new AtomicLong(0);
         return originFlux
                 .map(chunk -> {
                     // 解析每个 JSON 消息块
@@ -74,12 +92,14 @@ public class JsonMessageStreamHandler {
                             originalChatHistoryList, seenToolNames, interrupted);
                 })
                 .filter(StrUtil::isNotEmpty) // 过滤空字串
+                .doOnNext(chunk -> checkpointIfDue(chatHistoryService, appId, loginUser,
+                        chatHistoryStringBuilder, displayRowId, lastCheckpointAt))
                 .doOnComplete(() -> {
                     // 正常写完是 false；服务端主动取消（收到过哨兵）走这里时是 true
                     boolean wasInterrupted = interrupted.get();
                     String partial = persistCollected(chatHistoryService, chatHistoryOriginalService,
                             appId, loginUser, originalChatHistoryList,
-                            chatHistoryStringBuilder, aiResponseStringBuilder, wasInterrupted);
+                            chatHistoryStringBuilder, aiResponseStringBuilder, wasInterrupted, displayRowId);
                     if (wasInterrupted) {
                         aiCodeGeneratorServiceFactory.appendAssistantTextToMemory(appId, partial);
                     }
@@ -89,7 +109,7 @@ public class JsonMessageStreamHandler {
                     // 不在这里落库，已经生成的内容会随请求一起丢掉：重新进入会话只剩一条用户消息。
                     String partial = persistCollected(chatHistoryService, chatHistoryOriginalService,
                             appId, loginUser, originalChatHistoryList,
-                            chatHistoryStringBuilder, aiResponseStringBuilder, true);
+                            chatHistoryStringBuilder, aiResponseStringBuilder, true, displayRowId);
                     // langchain4j 只在响应完整结束时才把 AiMessage 写进 ChatMemory，
                     // 取消时补一条，否则同一会话里继续对话模型会完全不知道自己写到哪
                     aiCodeGeneratorServiceFactory.appendAssistantTextToMemory(appId, partial);
@@ -97,9 +117,58 @@ public class JsonMessageStreamHandler {
                 .doOnError(error -> {
                     // 如果AI回复失败，也要记录错误消息
                     String errorMessage = "AI回复失败: " + error.getMessage();
-                    chatHistoryService.addChatMessage(appId, errorMessage, ChatHistoryMessageTypeEnum.AI.getValue(), loginUser.getId());
-                    chatHistoryOriginalService.addOriginalChatMessage(appId, errorMessage, ChatHistoryMessageTypeEnum.AI.getValue(), loginUser.getId());
+                    try {
+                        String partial = chatHistoryStringBuilder.toString();
+                        if (displayRowId.get() != null) {
+                            String content = StrUtil.isBlank(partial) ? errorMessage : partial + "\n\n> " + errorMessage;
+                            saveOrUpdateDisplay(chatHistoryService, appId, loginUser, content, displayRowId);
+                        } else {
+                            chatHistoryService.addChatMessage(appId, errorMessage,
+                                    ChatHistoryMessageTypeEnum.AI.getValue(), loginUser.getId());
+                        }
+                    } catch (Exception e) {
+                        log.error("记录失败信息时出错，appId: {}", appId, e);
+                    }
+                    chatHistoryOriginalService.addOriginalChatMessage(appId, errorMessage,
+                            ChatHistoryMessageTypeEnum.AI.getValue(), loginUser.getId());
                 });
+    }
+
+    private void checkpointIfDue(ChatHistoryService chatHistoryService, long appId, User loginUser,
+                                 StringBuilder displayText, AtomicReference<Long> displayRowId,
+                                 AtomicLong lastCheckpointAt) {
+        long now = System.currentTimeMillis();
+        if (now - lastCheckpointAt.get() < CHECKPOINT_INTERVAL_MS) {
+            return;
+        }
+        String content = displayText.toString();
+        if (StrUtil.isBlank(content)) {
+            return;
+        }
+        lastCheckpointAt.set(now);
+        try {
+            saveOrUpdateDisplay(chatHistoryService, appId, loginUser, content + STREAMING_SUFFIX, displayRowId);
+        } catch (Exception e) {
+            log.warn("生成中段落库失败（不影响生成），appId: {}, 原因: {}", appId, e.toString());
+        }
+    }
+
+    private void saveOrUpdateDisplay(ChatHistoryService chatHistoryService, long appId, User loginUser,
+                                     String content, AtomicReference<Long> displayRowId) {
+        Long rowId = displayRowId.get();
+        if (rowId == null) {
+            ChatHistory row = ChatHistory.builder()
+                    .appId(appId)
+                    .userId(loginUser.getId())
+                    .message(content)
+                    .messageType(ChatHistoryMessageTypeEnum.AI.getValue())
+                    .build();
+            if (chatHistoryService.save(row)) {
+                displayRowId.set(row.getId());
+            }
+        } else {
+            chatHistoryService.updateById(ChatHistory.builder().id(rowId).message(content).build());
+        }
     }
 
     /**
@@ -120,7 +189,7 @@ public class JsonMessageStreamHandler {
                                     long appId, User loginUser,
                                     List<ChatHistoryOriginal> toolRecords,
                                     StringBuilder displayText, StringBuilder aiText,
-                                    boolean interrupted) {
+                                    boolean interrupted, AtomicReference<Long> displayRowId) {
         try {
             String aiContent = aiText.toString();
             String displayContent = displayText.toString();
@@ -147,10 +216,9 @@ public class JsonMessageStreamHandler {
                 chatHistoryOriginalService.addOriginalChatMessage(appId, aiContent,
                         ChatHistoryMessageTypeEnum.AI.getValue(), loginUser.getId());
             }
-            // 流式响应完成后，添加 AI 消息到对话历史（只有当有内容时才保存）
+            // 展示用消息：如果生成过程中已经写过检查点，就更新同一行，避免重复
             if (StrUtil.isNotBlank(displayContent)) {
-                chatHistoryService.addChatMessage(appId, displayContent,
-                        ChatHistoryMessageTypeEnum.AI.getValue(), loginUser.getId());
+                saveOrUpdateDisplay(chatHistoryService, appId, loginUser, displayContent, displayRowId);
             }
             if (interrupted) {
                 log.info("生成被中断，已落库已生成内容，appId: {}, 长度: {}", appId, displayContent.length());
