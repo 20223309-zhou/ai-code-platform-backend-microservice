@@ -31,9 +31,9 @@ public class FileWriteTool extends BaseTool {
             @ToolMemoryId Long appId
     ) {
         try {
-            relativeFilePath = normalizePath(relativeFilePath);
+            relativeFilePath = BaseTool.normalizePath(relativeFilePath);
             Path path = Paths.get(relativeFilePath);
-            Path projectRoot = resolveProjectRootDir(appId);
+            Path projectRoot = BaseTool.resolveProjectRootDir(appId);
             if (projectRoot == null) {
                 return "错误: 找不到应用 " + appId + " 的项目目录";
             }
@@ -78,5 +78,21 @@ public class FileWriteTool extends BaseTool {
                 %s
                 ```
                 """, getDisplayName(), relativeFilePath, suffix, content);
+    }
+
+    @Override
+    public String generateToolSummary(JSONObject arguments) {
+        String path = arguments == null ? null : arguments.getStr("relativeFilePath");
+        return path == null || path.isBlank() ? getDisplayName() : getDisplayName() + " " + path;
+    }
+
+    @Override
+    public String generateToolDetail(JSONObject arguments) {
+        if (arguments == null) return null;
+        String relativeFilePath = arguments.getStr("relativeFilePath");
+        String suffix = FileUtil.getSuffix(relativeFilePath);
+        String content = arguments.getStr("content");
+        if (content == null) return null;
+        return String.format("```%s\n%s\n```", suffix == null ? "" : suffix, content);
     }
 }

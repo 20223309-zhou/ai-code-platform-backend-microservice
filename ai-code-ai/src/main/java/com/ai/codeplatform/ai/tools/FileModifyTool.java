@@ -32,11 +32,11 @@ public class FileModifyTool extends BaseTool {
             @ToolMemoryId Long appId
     ) {
         try {
-            relativeFilePath = normalizePath(relativeFilePath);
+            relativeFilePath = BaseTool.normalizePath(relativeFilePath);
             // 文件的相对路径
             Path path = Paths.get(relativeFilePath);
             // 项目目录的绝对路径
-            Path projectRoot = resolveProjectRootDir(appId);
+            Path projectRoot = BaseTool.resolveProjectRootDir(appId);
             if (projectRoot == null) {
                 return "错误: 找不到应用 " + appId + " 的项目目录";
             }
@@ -92,5 +92,29 @@ public class FileModifyTool extends BaseTool {
                 ```
                 """, getDisplayName(), relativeFilePath, oldContent, newContent);
 
+    }
+
+    @Override
+    public String generateToolSummary(JSONObject arguments) {
+        String path = arguments == null ? null : arguments.getStr("relativeFilePath");
+        return path == null || path.isBlank() ? getDisplayName() : getDisplayName() + " " + path;
+    }
+
+    @Override
+    public String generateToolDetail(JSONObject arguments) {
+        if (arguments == null) return null;
+        String oldContent = arguments.getStr("oldContent");
+        String newContent = arguments.getStr("newContent");
+        return String.format("""
+                替换前：
+                ```
+                %s
+                ```
+                
+                替换后：
+                ```
+                %s
+                ```
+                """, oldContent == null ? "" : oldContent, newContent == null ? "" : newContent);
     }
 }

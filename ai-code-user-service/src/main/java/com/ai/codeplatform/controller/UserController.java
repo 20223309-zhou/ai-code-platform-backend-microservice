@@ -6,6 +6,7 @@ import cn.hutool.core.util.ObjUtil;
 import cn.hutool.core.util.StrUtil;
 import com.ai.codeplatform.annotation.AuthCheck;
 import com.ai.codeplatform.common.BaseResponse;
+import com.ai.codeplatform.common.BatchDeleteRequest;
 import com.ai.codeplatform.common.DeleteRequest;
 import com.ai.codeplatform.common.ResultUtils;
 import com.ai.codeplatform.constant.UserConstant;
@@ -13,6 +14,7 @@ import com.ai.codeplatform.exception.BusinessException;
 import com.ai.codeplatform.exception.ErrorCode;
 import com.ai.codeplatform.manager.CosManager;
 import com.ai.codeplatform.ai.model.dto.user.*;
+import com.ai.codeplatform.ai.model.vo.BatchDeleteResultVO;
 import com.ai.codeplatform.ai.model.vo.LoginUserVO;
 import com.ai.codeplatform.ai.model.vo.UserVO;
 import com.ai.codeplatform.ratelimit.annotation.RateLimit;
@@ -30,6 +32,7 @@ import com.ai.codeplatform.ai.model.entity.User;
 import com.ai.codeplatform.service.UserService;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
@@ -263,6 +266,50 @@ public class UserController {
         // 逻辑删除前先改写邮箱，释放唯一索引（否则该邮箱将永久无法再注册）
         boolean b = userService.deleteUserLogically(deleteRequest.getId());
         return ResultUtils.success(b);
+    }
+
+    /**
+     * 批量删除用户（管理员）。
+     * 逐条复用 deleteUserLogically（内部含邮箱墓碑、跨服务级联清理应用与附件）；
+     * 若含管理员或存在不存在的用户则整单拒绝。
+     */
+    @PostMapping("/delete/batch")
+    @AuthCheck(mustRole = UserConstant.ADMIN_ROLE)
+    public BaseResponse<BatchDeleteResultVO> batchDeleteUsers(@RequestBody BatchDeleteRequest request) {
+        if (request == null) {
+            throw new BusinessException(ErrorCode.PARAMS_ERROR, "请求参数不能为空");
+        }
+        List<Long> ids = request.validIds(100);
+        List<User> users = userService.listByIds(ids);
+        if (users.size() != ids.size()) {
+            throw new BusinessException(ErrorCode.NOT_FOUND_ERROR, "部分用户不存在，已取消批量删除");
+        }
+        for (User user : users) {
+            if (UserConstant.ADMIN_ROLE.equals(user.getUserRole())) {
+                throw new BusinessException(ErrorCode.OPERATION_ERROR, "不允许删除管理员，已取消批量删除");
+            }
+        }
+        int success = 0;
+        List<String> errors = new ArrayList<>();
+        for (Long id : ids) {
+            try {
+                if (userService.deleteUserLogically(id)) {
+                    success++;
+                } else {
+                    errors.add(id + ": 删除失败");
+                }
+            } catch (Exception e) {
+                log.error("批量删除用户失败，userId: {}", id, e);
+                errors.add(id + ": " + StrUtil.maxLength(e.getMessage(), 160));
+            }
+        }
+        if (success == 0 && !errors.isEmpty()) {
+            throw new BusinessException(ErrorCode.OPERATION_ERROR, "批量删除失败：" + errors.get(0));
+        }
+        if (!errors.isEmpty()) {
+            log.warn("批量删除用户部分失败，成功 {} 条，失败 {} 条：{}", success, errors.size(), errors);
+        }
+        return ResultUtils.success(new BatchDeleteResultVO(ids.size(), success, errors.size(), errors));
     }
 
     /**

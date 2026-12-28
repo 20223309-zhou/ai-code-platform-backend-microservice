@@ -59,6 +59,18 @@ public interface AppService extends IService<App> {
     Flux<String> chatToGenCode(Long appId, String message, String modelName, User loginUser, MultipartFile[]  files);
 
     /**
+     * 聊天生成代码（支持复用方案阶段已上传的图片 URL）。
+     */
+    Flux<String> chatToGenCode(Long appId, String message, String modelName, User loginUser,
+                               MultipartFile[] files, List<String> imageUrls);
+
+    /**
+     * 聊天生成代码（按模型引用，支持平台模型与用户自定义模型配置）。
+     */
+    Flux<String> chatToGenCode(Long appId, String message, com.ai.codeplatform.ai.model.ModelRef modelRef,
+                               User loginUser, MultipartFile[] files, List<String> imageUrls);
+
+    /**
      * 部署应用
      * @param appId 应用id
      * @param loginUser 登录用户
@@ -73,4 +85,10 @@ public interface AppService extends IService<App> {
      * @return 应用id
      */
     Long forkTemplate(Long templateId, User loginUser);
+
+    /**
+     * 逻辑删除用户时清理该用户名下的全部应用数据（应用 / 历史 / 附件 / 外部资源）。
+     * 由用户服务通过内部接口调用。
+     */
+    boolean purgeByUserId(Long userId);
 }

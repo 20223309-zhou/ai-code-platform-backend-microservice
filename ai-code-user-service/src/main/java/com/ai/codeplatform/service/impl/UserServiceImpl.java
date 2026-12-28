@@ -14,6 +14,8 @@ import com.mybatisflex.core.query.QueryWrapper;
 import com.mybatisflex.spring.service.impl.ServiceImpl;
 import com.ai.codeplatform.ai.model.entity.User;
 import com.ai.codeplatform.mapper.UserMapper;
+import com.ai.codeplatform.innerservice.InnerAppService;
+import com.ai.codeplatform.manager.CosManager;
 import com.ai.codeplatform.service.UserService;
 import com.ai.codeplatform.service.email.EmailCodeService;
 import com.ai.codeplatform.utils.EmailUtils;
@@ -41,6 +43,12 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User>  implements U
 
     @Resource
     private EmailCodeService emailCodeService;
+
+    @Resource
+    private InnerAppService innerAppService;
+
+    @Resource
+    private CosManager cosManager;
 
     /**
      * 用户注册（邮箱必填，需通过邮箱验证码校验）
@@ -195,6 +203,14 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User>  implements U
         if (user == null) {
             throw new BusinessException(ErrorCode.NOT_FOUND_ERROR, "用户不存在");
         }
+        // 先级联清理该用户名下的应用数据（应用、对话历史、附件、本地与 COS 资源）
+        // 跨服务调用失败时中止删除，避免留下孤儿数据
+        try {
+            innerAppService.purgeUserData(userId);
+        } catch (Exception e) {
+            log.error("清理用户应用数据失败，中止删除，userId: {}", userId, e);
+            throw new BusinessException(ErrorCode.OPERATION_ERROR, "删除用户失败：清理应用数据异常");
+        }
         String originEmail = user.getEmail();
         if (StrUtil.isNotBlank(originEmail)) {
             String tombstone = buildTombstoneEmail(originEmail, userId);
@@ -209,7 +225,19 @@ public class UserServiceImpl extends ServiceImpl<UserMapper, User>  implements U
             }
             log.info("逻辑删除用户 {}，邮箱已改写以释放唯一索引: {} -> {}", userId, originEmail, tombstone);
         }
-        return this.removeById(userId);
+        boolean removed = this.removeById(userId);
+        // 异步清理用户头像，失败不影响删除结果
+        if (StrUtil.isNotBlank(user.getUserAvatar())) {
+            String avatarUrl = user.getUserAvatar();
+            Thread.ofVirtual().start(() -> {
+                try {
+                    cosManager.deleteObjectByUrl(avatarUrl);
+                } catch (Exception e) {
+                    log.warn("删除用户头像失败，userId: {}, url: {}, 原因: {}", userId, avatarUrl, e.toString());
+                }
+            });
+        }
+        return removed;
     }
 
     /**

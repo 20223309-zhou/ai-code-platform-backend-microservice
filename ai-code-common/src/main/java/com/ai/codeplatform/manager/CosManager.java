@@ -7,6 +7,10 @@ import com.ai.codeplatform.config.CosClientConfig;
 import com.ai.codeplatform.exception.BusinessException;
 import com.ai.codeplatform.exception.ErrorCode;
 import com.qcloud.cos.COSClient;
+import com.qcloud.cos.model.COSObjectSummary;
+import com.qcloud.cos.model.DeleteObjectsRequest;
+import com.qcloud.cos.model.ListObjectsRequest;
+import com.qcloud.cos.model.ObjectListing;
 import com.qcloud.cos.model.PutObjectRequest;
 import com.qcloud.cos.model.PutObjectResult;
 import jakarta.annotation.Resource;
@@ -17,6 +21,7 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -72,6 +77,20 @@ public class CosManager {
      * 上传用户图片
      */
     /**
+     * 把 COS 对象复制到新键（不改动源对象）。
+     *
+     * @param sourceKey      源对象键
+     * @param destinationKey 目标对象键
+     * @return 目标对象的访问 URL
+     */
+    public String copyObject(String sourceKey, String destinationKey) {
+        cosClient.copyObject(
+                cosClientConfig.getBucket(), sourceKey,
+                cosClientConfig.getBucket(), destinationKey);
+        return cosClientConfig.getHost() + "/" + destinationKey;
+    }
+
+    /**
      * 删除 COS 对象
      * <p>
      * 异常在这里就收敛掉（记录日志 + 返回 false），不向上抛：
@@ -104,16 +123,44 @@ public class CosManager {
      * @return 是否删除成功
      */
     public boolean deleteObjectByUrl(String url) {
-        String host = cosClientConfig.getHost();
-        if (StrUtil.isBlank(url) || StrUtil.isBlank(host) || !url.startsWith(host)) {
-            log.warn("跳过非本站 COS 地址的删除: {}", url);
-            return false;
-        }
-        String key = url.substring(host.length());
+        String key = toObjectKey(url);
         if (StrUtil.isBlank(key)) {
             return false;
         }
         return deleteObject(key);
+    }
+
+    /**
+     * URL → COS 对象键。
+     * <p>
+     * 上传时 key 是 {@code "chat_photo/1/x.png"}（无前导斜杠），而访问 URL 是
+     * {@code host + "/" + key}，直接截断会得到带前导斜杠的 key，与真实对象键不一致。
+     * 这里统一去掉前导斜杠。
+     *
+     * @return 对象键；非本站 COS 地址返回 null
+     */
+    public String toObjectKey(String url) {
+        String host = cosClientConfig.getHost();
+        if (StrUtil.isBlank(url) || StrUtil.isBlank(host) || !url.startsWith(host)) {
+            log.warn("跳过非本站 COS 地址: {}", url);
+            return null;
+        }
+        return StrUtil.removePrefix(url.substring(host.length()), "/");
+    }
+
+    /**
+     * 校验 URL 是否为本应用 COS 下指定前缀的对象。
+     *
+     * @param url       待校验的 URL
+     * @param keyPrefix 期望的对象键前缀（不含 host 与前导斜杠）
+     * @return 合法返回 true
+     */
+    public boolean isUrlUnderPrefix(String url, String keyPrefix) {
+        if (StrUtil.isBlank(keyPrefix)) {
+            return false;
+        }
+        String key = toObjectKey(url);
+        return key != null && key.startsWith(StrUtil.removePrefix(keyPrefix, "/"));
     }
 
     public String putUserImage(Long userId, MultipartFile multipartFile,String path) {
@@ -169,6 +216,53 @@ public class CosManager {
         }
         return cosClientConfig.getHost() + "/" + uploadPath;
     }
+    /**
+     * 列出某前缀下的所有对象（含键与最后修改时间）。
+     * <p>
+     * 用于定时清理：COS 的 list 单次最多 1000 条，由 marker 驱动分页，
+     * 必须循环到 isTruncated 为 false 才不会漏删。
+     *
+     * @param prefix 对象键前缀，例如 {@code "plan_photo/"}
+     * @return 全部对象摘要；查询失败时抛出，交由调用方决定是否保留现场
+     */
+    public List<COSObjectSummary> listObjects(String prefix) {
+        List<COSObjectSummary> objects = new ArrayList<>();
+        String marker = null;
+        while (true) {
+            ListObjectsRequest request = new ListObjectsRequest()
+                    .withBucketName(cosClientConfig.getBucket())
+                    .withPrefix(prefix)
+                    .withMaxKeys(1000);
+            if (StrUtil.isNotBlank(marker)) {
+                request.setMarker(marker);
+            }
+            ObjectListing listing = cosClient.listObjects(request);
+            objects.addAll(listing.getObjectSummaries());
+            if (!listing.isTruncated()) {
+                break;
+            }
+            marker = listing.getNextMarker();
+            if (StrUtil.isBlank(marker)) {
+                break;
+            }
+        }
+        return objects;
+    }
+
+    /**
+     * 批量删除对象键。COS 单次上限 1000 条，调用方需自行分片。
+     *
+     * @param keys 待删除的对象键
+     */
+    public void deleteObjects(List<String> keys) {
+        if (keys == null || keys.isEmpty()) {
+            return;
+        }
+        DeleteObjectsRequest request = new DeleteObjectsRequest(cosClientConfig.getBucket())
+                .withKeys(keys.toArray(new String[0]));
+        cosClient.deleteObjects(request);
+    }
+
     /**
      * 删除临时文件
      */

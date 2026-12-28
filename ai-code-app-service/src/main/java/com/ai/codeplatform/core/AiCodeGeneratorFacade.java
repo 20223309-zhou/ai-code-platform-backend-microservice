@@ -3,22 +3,27 @@ package com.ai.codeplatform.core;
 import cn.hutool.core.io.FileUtil;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONUtil;
-import com.ai.codeplatform.Interceptor.RagSwitchHolder;
 import com.ai.codeplatform.ai.AiCodeGeneratorService;
-import com.ai.codeplatform.ai.AiCodeGeneratorServiceFactory;
 import com.ai.codeplatform.ai.AiUsageContext;
+import com.ai.codeplatform.ai.AiCodeGeneratorServiceFactory;
+import com.ai.codeplatform.ai.model.HtmlCodeResult;
+import com.ai.codeplatform.ai.model.ModelRef;
+import com.ai.codeplatform.ai.model.MultiFileCodeResult;
 import com.ai.codeplatform.ai.model.message.AiResponseMessage;
+import com.ai.codeplatform.ai.model.message.StreamErrorMessage;
 import com.ai.codeplatform.ai.model.message.ToolExecutedMessage;
 import com.ai.codeplatform.ai.model.message.ToolRequestMessage;
 import com.ai.codeplatform.ai.model.message.StreamMessageTypeEnum;
 import com.ai.codeplatform.constant.AppConstant;
 import com.ai.codeplatform.core.builder.VueProjectBuilder;
+import com.ai.codeplatform.Interceptor.RagSwitchHolder;
 import com.ai.codeplatform.core.parser.CodeParserExecutor;
 import com.ai.codeplatform.core.saver.CodeFileSaverExecutor;
 import com.ai.codeplatform.exception.BusinessException;
 import com.ai.codeplatform.exception.ErrorCode;
 import com.ai.codeplatform.manager.CancelGenerationManager;
 import com.ai.codeplatform.ai.model.enums.CodeGenTypeEnum;
+import com.ai.codeplatform.ai.model.enums.ModelEnum;
 import dev.langchain4j.agent.tool.ToolExecutionRequest;
 import dev.langchain4j.data.message.TextContent;
 import dev.langchain4j.data.message.UserMessage;
@@ -61,19 +66,35 @@ public class AiCodeGeneratorFacade {
      * @param userMessage     用户提示词
      * @param codeGenTypeEnum 生成类型
      * @param appId           应用 ID
-     * @param modelName       模型名（为空时回退默认模型）
+     */
+    public Flux<String> generateAndSaveCodeStream(UserMessage userMessage, CodeGenTypeEnum codeGenTypeEnum, Long appId, String modelName) {
+        return generateAndSaveCodeStream(userMessage, codeGenTypeEnum, appId, ModelRef.platform(modelName));
+    }
+
+    /**
+     * 统一入口（按模型引用）：平台模型或用户自定义模型配置。
+     *
+     * @param modelRef 模型引用（平台模型 / 自定义配置）
      */
     public Flux<String> generateAndSaveCodeStream(UserMessage userMessage, CodeGenTypeEnum codeGenTypeEnum,
-                                                  Long appId, String modelName) {
+                                                  Long appId, ModelRef modelRef) {
         if (codeGenTypeEnum == null) {
             throw new BusinessException(ErrorCode.SYSTEM_ERROR, "生成类型为空");
         }
-        // 告诉 RAG 当前技术栈，检索时按 project_type 过滤，避免检索到其它框架的代码
-        // 取值 html / multi / vue / react，与向量库 metadata 及 SplitExecutor 解析规则一致
+        ModelRef effectiveRef = modelRef == null
+                ? ModelRef.platform(ModelEnum.DEEP_SEEK.getModelName()) : modelRef;
+        // 落库 / 用量 / 操作日志只记录模型标识（varchar(64)），自定义模型带 custom: 前缀便于区分来源
+        String modelName = effectiveRef.displayName();
+        // 告诉 RAG「当前是哪种技术栈」，检索时按 project_type 过滤。
+        // 不这么做的话，知识库里其它框架的代码会被当作"风格参考"注入，
+        // 最典型的后果是 React 项目检索到 Vue 代码后把 v-if / @click 写进 JSX。
+        // 取值与向量库 metadata 一致：html / multi / vue / react
+        // （CodeGenTypeEnum 的 value 是 html / multi_file / vue_project / react_project，
+        //  统一取第一段，与 SplitExecutor 里解析目录名的规则保持一致）
         RagSwitchHolder.setProjectType(codeGenTypeEnum.getValue().split("_")[0]);
-        // 根据 appId、生成类型与模型获取对应的 AI 服务实例
-        AiCodeGeneratorService aiCodeGeneratorService =
-                aiCodeGeneratorServiceFactory.getAiCodeGeneratorService(appId, codeGenTypeEnum, modelName);
+        // 根据 appId + 模型引用获取对应的 AI 服务实例（自定义模型的缓存键含 configId 与版本）
+        AiCodeGeneratorService aiCodeGeneratorService = aiCodeGeneratorServiceFactory
+                .getAiCodeGeneratorService(appId, codeGenTypeEnum, effectiveRef);
         // 把图片注入记忆：langchain4j 对 @UserMessage UserMessage 参数会序列化为 toString() 导致图片丢失，
         // 因此图片改由记忆(ChatMemory)传入，文本仍通过 @UserMessage String 参数传入
         aiCodeGeneratorServiceFactory.addUserImagesToMemory(appId, userMessage);
@@ -101,7 +122,7 @@ public class AiCodeGeneratorFacade {
                 yield processTokenStream(codeStream, appId, modelName);
             }
             case REACT_PROJECT -> {
-                // 与 Vue 工程模式同构：独立目录前缀、独立提示词，其余完全复用
+                // 与 Vue 工程模式同构：独立目录前缀、独立提示词，其余（工具集、构建、流处理）完全复用
                 String projectPath = AppConstant.CODE_OUTPUT_ROOT_DIR + "/react_project_" + appId;
                 FileUtil.mkdir(projectPath);
                 TokenStream codeStream = aiCodeGeneratorService.generateReactProjectCodeStream(appId, userText);
@@ -115,12 +136,6 @@ public class AiCodeGeneratorFacade {
     }
 
     /**
-     * 中断收尾：先发一个中断哨兵，再正常 complete。
-     * 为什么不直接 {@code sink.complete()}：对下游来说那和「模型正常写完」完全一样，
-     * 只会触发 doOnComplete，落库时无法区分，既不会打中断标记，也不会补对话记忆。
-     * 哨兵是让「服务端主动取消」可被识别的唯一信号，handler 收到后置位并丢掉这一帧。
-     */
-    /**
      * 累加用量。任一为空时取另一个，避免 NPE。
      */
     private void accumulateUsage(AtomicReference<TokenUsage> acc, TokenUsage usage) {
@@ -130,10 +145,18 @@ public class AiCodeGeneratorFacade {
         acc.updateAndGet(prev -> prev == null ? usage : prev.add(usage));
     }
 
+    /**
+     * 中断收尾：先发一个中断哨兵，再正常 complete。
+     * 为什么不直接 {@code sink.complete()}：对下游来说那和「模型正常写完」完全一样，
+     * 只会触发 doOnComplete，落库时无法区分，既不会打中断标记，也不会补对话记忆。
+     * 哨兵是让「服务端主动取消」可被识别的唯一信号，handler 收到后置位并丢掉这一帧
+     * （不展示、不入库）。
+     */
     private void completeAsInterrupted(FluxSink<String> sink, Long appId,
                                        AtomicReference<TokenUsage> usageAcc, String modelName,
                                        AtomicInteger intermediateCalls) {
-        // 中断时模型不会返回「最后一轮」的 usage，但前面各轮已真实计费
+        // 中断时模型不会返回「最后一轮」的 usage，但前面各轮已经真实计费，
+        // 把已累计的部分记下来，比在日志里留空更有价值（标记为 partial）
         if (usageAcc != null && usageAcc.get() != null) {
             AiUsageContext.setPartial(appId, modelName, usageAcc.get(), intermediateCalls.get() + 1);
         }
@@ -142,14 +165,59 @@ public class AiCodeGeneratorFacade {
     }
 
     /**
-     * 将 TokenStream 转换为 Flux<String>，并传递工具调用信息
+     * 模型侧异常收尾：先发一个错误帧，再正常 complete。
+     *
+     * 为什么不用 {@code sink.error}：那会异常终止连接，最后一帧往往来不及 flush，
+     * 前端只能看到浏览器层的 "network error"，无法区分「模型挂了」和「网断了」，
+     * 也会把「已生成内容 + 失败原因」的落库交给 doOnError 一条路径去处理。
+     * 走正常帧 + complete 后，handler 收到 ERROR 帧即可落库，前端也能拿到确切原因。
+     *
+     * 原因要脱敏：上游异常 message 可能带 URL、key 片段、内网地址，只保留可读的部分。
+     */
+    private void completeAsError(FluxSink<String> sink, Long appId, Throwable error) {
+        cancelGenerationManager.remove(appId);
+        String reason = describeModelError(error);
+        log.error("模型调用失败，appId: {}, 原因: {}", appId, reason, error);
+        sink.next(JSONUtil.toJsonStr(new StreamErrorMessage("MODEL_ERROR", reason)));
+        sink.complete();
+    }
+
+    /**
+     * 把上游异常翻译成一句可以给用户看的原因。
+     *
+     * 只做粗粒度归类，不拼接原始 message 全文：上游 message 常含请求 URL、鉴权头片段、
+     * 内网地址，直接把全文透给前端既难看也有泄露风险。
+     */
+    public static String describeModelError(Throwable error) {
+        if (error == null) {
+            return "模型服务暂时不可用，请稍后重试";
+        }
+        String raw = error.getMessage() == null ? "" : error.getMessage().toLowerCase();
+        if (raw.contains("rate limit") || raw.contains("429") || raw.contains("too many")) {
+            return "模型服务限流，请稍后重试";
+        }
+        if (raw.contains("timeout") || raw.contains("timed out") || raw.contains("read timed")) {
+            return "模型响应超时，请稍后重试";
+        }
+        if (raw.contains("401") || raw.contains("403") || raw.contains("unauthorized")) {
+            return "模型服务鉴权失败，请联系管理员";
+        }
+        if (raw.contains("insufficient") || raw.contains("quota") || raw.contains("balance")) {
+            return "模型额度不足，请联系管理员";
+        }
+        String simple = error.getClass().getSimpleName();
+        return "模型服务暂时不可用（" + simple + "），请稍后重试";
+    }
+
+    /**
+     * 将 TokenStream 转换为 Flux，并传递工具调用信息
      * @param tokenStream TokenStream 对象
-     * @return Flux<String> 流式响应
+     * @return 流式字符串响应
      */
     private Flux<String> processTokenStream(TokenStream tokenStream, Long appId, String modelName) {
         // 标记本轮生成中 AI 是否已自行调用构建工具（buildVueProject）
         AtomicBoolean buildToolInvoked = new AtomicBoolean(false);
-        // 工具循环里每轮都是一次独立计费调用，只取最后一轮会严重低估
+        // 工具循环里每轮都是一次独立计费调用，只取最后一轮会严重低估，这里逐轮累加
         AtomicReference<TokenUsage> usageAcc = new AtomicReference<>();
         AtomicInteger intermediateCalls = new AtomicInteger(0);
         return Flux.create(sink -> {
@@ -209,14 +277,20 @@ public class AiCodeGeneratorFacade {
                         ToolExecutedMessage toolExecutedMessage = new ToolExecutedMessage(toolExecution);
                         sink.next(JSONUtil.toJsonStr(toolExecutedMessage));
                     })
-                    // 每一轮带 tool_calls 的响应都会回调这里，usage 必须累计
+                    // 每一轮带 tool_calls 的响应都会回调这里，usage 必须累计，不能只记最后一轮
                     .onIntermediateResponse(response -> {
                         intermediateCalls.incrementAndGet();
                         accumulateUsage(usageAcc, response.tokenUsage());
                     })
                     .onCompleteResponse((ChatResponse response) -> {
+                        // 最终一轮 + 前面各轮 = 本轮对话真实用量；日志切面在同一个调用栈里 poll 它
                         accumulateUsage(usageAcc, response.tokenUsage());
                         AiUsageContext.set(appId, modelName, usageAcc.get(), intermediateCalls.get() + 1);
+                        if (intermediateCalls.get() > 0) {
+                            log.info("多轮工具调用完成，appId: {}, 中间轮次: {}, 总token: {}",
+                                    appId, intermediateCalls.get(),
+                                    usageAcc.get() == null ? null : usageAcc.get().totalTokenCount());
+                        }
                         if (cancelGenerationManager.isCancelled(appId)) {
                             cancelGenerationManager.remove(appId);
                             sink.complete();
@@ -226,19 +300,14 @@ public class AiCodeGeneratorFacade {
                         sink.complete();
                         // 构建已改由 AI 通过 buildVueProject 工具自主触发（构建失败会把错误日志
                         // 返回给 AI 分析修复）。兜底：本轮 AI 未调用构建工具时，异步构建一次，
-                        // 保证部署/预览不受影响。
-                        // 注意：必须是异步 + 放在 sink.complete() 之后，否则会把流式响应拖到构建结束。
+                        // 保证部署/预览不受影响
                         if (!buildToolInvoked.get()) {
                             String projectPath = AppConstant.CODE_OUTPUT_ROOT_DIR + "/vue_project_" + appId;
                             log.info("本轮生成未调用构建工具，执行兜底异步构建, appId: {}", appId);
                             vueProjectBuilder.buildProjectAsync(projectPath);
                         }
                     })
-                    .onError((Throwable error) -> {
-                        cancelGenerationManager.remove(appId);
-                        error.printStackTrace();
-                        sink.error(error);
-                    })
+                    .onError(error -> completeAsError(sink, appId, error))
                     .start();
 
         });
@@ -254,13 +323,14 @@ public class AiCodeGeneratorFacade {
     private Flux<String> processTokenStream(TokenStream tokenStream, CodeGenTypeEnum codeGenType, Long appId, String modelName) {
         StringBuilder codeBuilder = new StringBuilder();
         AtomicBoolean writeToolInvoked = new AtomicBoolean(false);
-        // 工具循环里每轮都是一次独立计费调用，只取最后一轮会严重低估
+        // 工具循环里每轮都是一次独立计费调用，只取最后一轮会严重低估，这里逐轮累加
         AtomicReference<TokenUsage> usageAcc = new AtomicReference<>();
         AtomicInteger intermediateCalls = new AtomicInteger(0);
         return Flux.create(sink -> {
             tokenStream
+                    // 处理AI响应的信息
                     .onPartialResponseWithContext((PartialResponse partialResponse, PartialResponseContext context) -> {
-                        // 检查是否已取消生成，若取消则终止流
+                        // 检查用户是否已取消生成，若取消则终止流
                         if (cancelGenerationManager.isCancelled(appId)) {
                             context.streamingHandle().cancel();
                             log.info("生成阶段，用户取消生成，取消任务：{}", appId);
@@ -271,9 +341,12 @@ public class AiCodeGeneratorFacade {
                         codeBuilder.append(partialResponse.text());
                         // 封装AI响应消息并发送到流中
                         AiResponseMessage aiResponseMessage = new AiResponseMessage(partialResponse.text());
+                        // 转为json字符串继续交给下游处理
                         sink.next(JSONUtil.toJsonStr(aiResponseMessage));
                     })
+                    // 处理AI的思考信息
                     .onPartialThinkingWithContext((PartialThinking partialThinking,PartialThinkingContext context) -> {
+                        // 检查用户是否已取消生成，若取消则终止流
                         if (cancelGenerationManager.isCancelled(appId)) {
                             context.streamingHandle().cancel();
                             log.info("思考阶段，用户取消生成，取消任务：{}", appId);
@@ -281,12 +354,14 @@ public class AiCodeGeneratorFacade {
                             completeAsInterrupted(sink, appId, usageAcc, modelName, intermediateCalls);
                             return;
                         }
+                        // 将AI思考过程封装为map后，转为json字符串给下游处理
                         Map<String, String> thinkingMsg = Map.of(
                                 "type", StreamMessageTypeEnum.THINKING.getValue(),
                                 "data", partialThinking.text()
                         );
                         sink.next(JSONUtil.toJsonStr(thinkingMsg));
                     })
+                    // 处理工具调用信息，标记写文件工具被调用
                     .onPartialToolCallWithContext((PartialToolCall partialToolCall, PartialToolCallContext context) -> {
                         if (cancelGenerationManager.isCancelled(appId)) {
                             context.streamingHandle().cancel();
@@ -316,14 +391,20 @@ public class AiCodeGeneratorFacade {
                         ToolExecutedMessage toolExecutedMessage = new ToolExecutedMessage(toolExecution);
                         sink.next(JSONUtil.toJsonStr(toolExecutedMessage));
                     })
-                    // 每一轮带 tool_calls 的响应都会回调这里，usage 必须累计
+                    // 每一轮带 tool_calls 的响应都会回调这里，usage 必须累计，不能只记最后一轮
                     .onIntermediateResponse(response -> {
                         intermediateCalls.incrementAndGet();
                         accumulateUsage(usageAcc, response.tokenUsage());
                     })
                     .onCompleteResponse((ChatResponse response) -> {
+                        // 最终一轮 + 前面各轮 = 本轮对话真实用量；日志切面在同一个调用栈里 poll 它
                         accumulateUsage(usageAcc, response.tokenUsage());
                         AiUsageContext.set(appId, modelName, usageAcc.get(), intermediateCalls.get() + 1);
+                        if (intermediateCalls.get() > 0) {
+                            log.info("多轮工具调用完成，appId: {}, 中间轮次: {}, 总token: {}",
+                                    appId, intermediateCalls.get(),
+                                    usageAcc.get() == null ? null : usageAcc.get().totalTokenCount());
+                        }
                         if (cancelGenerationManager.isCancelled(appId)) {
                             cancelGenerationManager.remove(appId);
                             sink.complete();
@@ -347,52 +428,14 @@ public class AiCodeGeneratorFacade {
                             log.error("保存失败: {}", e.getMessage());
                         }
                     })
-                    .onError((Throwable error) -> {
-                        cancelGenerationManager.remove(appId);
-                        error.printStackTrace();
-                        sink.error(error);
-                    })
+                    .onError(error -> completeAsError(sink, appId, error))
                     .start();
         });
     }
 
-//    /**
-//     * 通用流式代码处理方法（使用 appId）
-//     *
-//     * @param codeStream  代码流
-//     * @param codeGenType 代码生成类型
-//     * @param appId       应用 ID
-//     * @return 流式响应
-//     */
-//    private Flux<String> processCodeStream(Flux<String> codeStream, CodeGenTypeEnum codeGenType, Long appId) {
-//        StringBuilder codeBuilder = new StringBuilder();
-//        return codeStream
-//                .takeWhile(chunk -> !cancelGenerationManager.isCancelled(appId))
-//                .doOnNext(chunk -> {
-//                    codeBuilder.append(chunk);
-//                })
-//                .doOnComplete(() -> {
-//                    cancelGenerationManager.remove(appId);
-//                    if (cancelGenerationManager.isCancelled(appId)) {
-//                        return;
-//                    }
-//                    try {
-//                        String completeCode = codeBuilder.toString();
-//                        Object parsedResult = CodeParserExecutor.executeParser(completeCode, codeGenType);
-//                        File savedDir = CodeFileSaverExecutor.executeSaver(parsedResult, codeGenType, appId);
-//                        log.info("保存成功，路径为：" + savedDir.getAbsolutePath());
-//                    } catch (Exception e) {
-//                        log.error("保存失败: {}", e.getMessage());
-//                    }
-//                })
-//                .doOnCancel(() -> cancelGenerationManager.remove(appId))
-//                .doOnError(e -> cancelGenerationManager.remove(appId));
-//    }
-
     /**
      * 从多模态 UserMessage 中提取纯文本内容（忽略图片等二进制内容），
      * 用于作为 {@code @UserMessage String} 参数传给 AI 服务。
-     * <p>
      * 注意：不能使用 {@code UserMessage.singleText()}，该方法在含图片的多模态消息上会抛出异常。
      * 图片由 {@link AiCodeGeneratorServiceFactory#addUserImagesToMemory} 单独注入 ChatMemory。
      *

@@ -4,16 +4,22 @@ import com.ai.codeplatform.constant.AppConstant;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
+import org.springframework.http.CacheControl;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.MediaTypeFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.context.request.ServletWebRequest;
 import org.springframework.web.servlet.HandlerMapping;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 
 @RestController
 @RequestMapping("/static")
@@ -52,10 +58,22 @@ public class StaticResourceController {
             if (!file.exists()) {
                 return ResponseEntity.notFound().build();
             }
-            // 返回文件资源
+            // 返回文件资源（带缓存头 + ETag/Last-Modified 协商缓存）
             Resource resource = new FileSystemResource(file);
+            long lastModified = file.lastModified();
+            String etag = "\"" + file.length() + "-" + lastModified + "\"";
+            CacheControl cacheControl = resolveCacheControl(resourcePath);
+            ServletWebRequest webRequest = new ServletWebRequest(request);
+            if (webRequest.checkNotModified(etag, lastModified)) {
+                return ResponseEntity.status(HttpStatus.NOT_MODIFIED)
+                        .cacheControl(cacheControl)
+                        .build();
+            }
             return ResponseEntity.ok()
-                    .header("Content-Type", getContentTypeWithCharset(filePath))
+                    .contentType(resolveMediaType(resource))
+                    .cacheControl(cacheControl)
+                    .eTag(etag)
+                    .lastModified(lastModified)
                     .body(resource);
         } catch (Exception e) {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
@@ -63,14 +81,44 @@ public class StaticResourceController {
     }
 
     /**
-     * 根据文件扩展名返回带字符编码的 Content-Type
+     * 预览资源缓存策略：
+     * - Vite 构建产物 /assets/ 带内容哈希，可长期强缓存（immutable），刷新预览时不再重新下载；
+     * - index.html 每次协商缓存（no-cache + ETag/Last-Modified），重新构建后能立刻拿到新入口；
+     * - 其余图片 / 字体等短缓存 1 小时。
      */
-    private String getContentTypeWithCharset(String filePath) {
-        if (filePath.endsWith(".html")) return "text/html; charset=UTF-8";
-        if (filePath.endsWith(".css")) return "text/css; charset=UTF-8";
-        if (filePath.endsWith(".js")) return "application/javascript; charset=UTF-8";
-        if (filePath.endsWith(".png")) return "image/png";
-        if (filePath.endsWith(".jpg")) return "image/jpeg";
-        return "application/octet-stream";
+    private CacheControl resolveCacheControl(String resourcePath) {
+        if (resourcePath.startsWith("/assets/") || resourcePath.startsWith("/dist/assets/")) {
+            return CacheControl.maxAge(Duration.ofDays(365)).cachePublic().immutable();
+        }
+        if (resourcePath.endsWith(".html")) {
+            return CacheControl.noCache();
+        }
+        return CacheControl.maxAge(Duration.ofHours(1)).cachePublic();
+    }
+
+    /**
+     * 按扩展名推导 Content-Type：Spring 内置 mime.types 覆盖 svg / ico / webp / woff2 / json 等，
+     * 避免旧白名单漏掉的类型一律退化为 application/octet-stream，导致浏览器把
+     * logo.svg 这类资源当成下载文件（典型现象：生成页刷新后下载 logo.svg）。
+     * 文本类补 UTF-8，图片/字体等二进制保持原样。
+     */
+    private MediaType resolveMediaType(Resource resource) {
+        MediaType mediaType = MediaTypeFactory.getMediaType(resource)
+                .orElse(MediaType.APPLICATION_OCTET_STREAM);
+        return needsCharset(mediaType)
+                ? new MediaType(mediaType, StandardCharsets.UTF_8)
+                : mediaType;
+    }
+
+    private boolean needsCharset(MediaType mediaType) {
+        String type = mediaType.getType();
+        String subtype = mediaType.getSubtype();
+        if ("image".equals(type) || "audio".equals(type) || "video".equals(type) || "font".equals(type)) {
+            return false;
+        }
+        return "text".equals(type)
+                || "json".equals(subtype) || subtype.endsWith("+json")
+                || "xml".equals(subtype) || subtype.endsWith("+xml")
+                || "javascript".equals(subtype);
     }
 }

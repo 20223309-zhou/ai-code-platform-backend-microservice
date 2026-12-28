@@ -2,6 +2,8 @@ package com.ai.codeplatform.ai;
 
 import cn.hutool.core.util.StrUtil;
 import com.ai.codeplatform.ai.guardrail.PromptSafetyInputGuardrail;
+import com.ai.codeplatform.ai.model.ModelInstanceResolver;
+import com.ai.codeplatform.ai.model.ModelRef;
 import com.ai.codeplatform.ai.tools.*;
 import com.ai.codeplatform.exception.BusinessException;
 import com.ai.codeplatform.exception.ErrorCode;
@@ -69,6 +71,9 @@ public class AiCodeGeneratorServiceFactory {
 
     @Resource
     private GenerateLogoTool generateLogoTool;
+
+    @Resource
+    private ModelInstanceResolver modelInstanceResolver;
     /**
      * AI 服务实例缓存
      */
@@ -96,6 +101,21 @@ public class AiCodeGeneratorServiceFactory {
             .build();
 
     /**
+     * 换方案时失效该 appId 的本地服务与记忆缓存，
+     * 使下一轮重建 AiService 时从清空后的 Redis / DB 重新加载上下文。
+     */
+    public void evictAppCache(long appId) {
+        memoryCache.invalidate(appId);
+        String prefix = appId + "_";
+        List<String> keys = serviceCache.asMap().keySet().stream()
+                .filter(key -> key.startsWith(prefix))
+                .toList();
+        if (!keys.isEmpty()) {
+            serviceCache.invalidateAll(keys);
+        }
+    }
+
+    /**
      * 根据 appId 获取服务（带缓存）这个方法是为了兼容历史逻辑
      */
     public AiCodeGeneratorService getAiCodeGeneratorService(long appId) {
@@ -106,8 +126,17 @@ public class AiCodeGeneratorServiceFactory {
      * 根据 appId 和代码生成类型获取服务（带缓存）
      */
     public AiCodeGeneratorService getAiCodeGeneratorService(long appId, CodeGenTypeEnum codeGenType, String modelName) {
-        String cacheKey = buildCacheKey(appId, codeGenType, modelName);
-        return serviceCache.get(cacheKey, key -> createAiCodeGeneratorService(appId, codeGenType, modelName));
+        return getAiCodeGeneratorService(appId, codeGenType, ModelRef.platform(modelName));
+    }
+
+    /**
+     * 根据 appId、代码生成类型与模型引用获取服务（带缓存）。
+     * 自定义模型的缓存键包含 configId 与配置版本，避免与他人同名模型串用、改配置后复用旧实例。
+     */
+    public AiCodeGeneratorService getAiCodeGeneratorService(long appId, CodeGenTypeEnum codeGenType, ModelRef modelRef) {
+        ModelRef effective = modelRef == null ? ModelRef.platform(ModelEnum.DEEP_SEEK.getModelName()) : modelRef;
+        String cacheKey = buildCacheKey(appId, codeGenType, effective);
+        return serviceCache.get(cacheKey, key -> createAiCodeGeneratorService(appId, codeGenType, effective));
     }
 
     /**
@@ -160,7 +189,7 @@ public class AiCodeGeneratorServiceFactory {
     /**
      * 创建新的 AI 服务实例
      */
-    private AiCodeGeneratorService createAiCodeGeneratorService(long appId, CodeGenTypeEnum codeGenType, String modelName) {
+    private AiCodeGeneratorService createAiCodeGeneratorService(long appId, CodeGenTypeEnum codeGenType, ModelRef modelRef) {
         // 对话记忆按 appId 共享（与类型/模型无关），保证切换模型后上下文不丢
         MessageWindowChatMemory chatMemory = getOrCreateChatMemory(appId);
         // 根据代码生成类型选择不同的模型配置
@@ -169,7 +198,7 @@ public class AiCodeGeneratorServiceFactory {
                 // Vue / React 同属「工程模式」：需要全套文件工具 + 构建工具 + 技能，
                 // 所以共用同一分支，差异只在系统提示词（由调用方方法决定）
                 // 使用多例模式的 StreamingChatModel 解决并发问题
-                StreamingChatModel reasoningStreamingChatModel = resolveStreamingChatModel(modelName);
+                StreamingChatModel reasoningStreamingChatModel = resolveStreamingChatModel(modelRef);
                 yield withRag(AiServices.builder(AiCodeGeneratorService.class)
                         .streamingChatModel(reasoningStreamingChatModel)
                         .toolProvider(skills.toolProvider())
@@ -184,9 +213,9 @@ public class AiCodeGeneratorServiceFactory {
             }
             case HTML -> {
                 // 使用多例模式的 StreamingChatModel 解决并发问题
-                StreamingChatModel openAiStreamingChatModel = resolveStreamingChatModel(modelName);
+                StreamingChatModel openAiStreamingChatModel = resolveStreamingChatModel(modelRef);
                 yield withRag(AiServices.builder(AiCodeGeneratorService.class)
-                        .chatModel(resolveChatModel(modelName))
+                        .chatModel(resolveChatModel(modelRef))
                         .toolProvider(skills.toolProvider())
                         .streamingChatModel(openAiStreamingChatModel)
                         .chatMemoryProvider(memoryId -> chatMemory)
@@ -198,9 +227,9 @@ public class AiCodeGeneratorServiceFactory {
             }
             case MULTI_FILE -> {
                 // 使用多例模式的 StreamingChatModel 解决并发问题
-                StreamingChatModel multiStreamingChatModel = resolveStreamingChatModel(modelName);
+                StreamingChatModel multiStreamingChatModel = resolveStreamingChatModel(modelRef);
                 yield withRag(AiServices.builder(AiCodeGeneratorService.class)
-                        .chatModel(resolveChatModel(modelName))
+                        .chatModel(resolveChatModel(modelRef))
                         .toolProvider(skills.toolProvider())
                         .streamingChatModel(multiStreamingChatModel)
                         .chatMemoryProvider(memoryId -> chatMemory)
@@ -278,14 +307,18 @@ public class AiCodeGeneratorServiceFactory {
     public AppPlanService appPlanService(@Qualifier("planChatModelPrototype") ChatModel planChatModel) {
         return AiServices.builder(AppPlanService.class)
                 .chatModel(planChatModel)
+                .inputGuardrails(new PromptSafetyInputGuardrail())
                 .build();
     }
 
     /**
-     * 按模型名解析流式模型（多例 prototype，解决并发问题）；未知模型回退 DeepSeek。
+     * 按模型引用解析流式模型：自定义配置走 ModelInstanceResolver，平台模型走 prototype bean（未知回退 DeepSeek）。
      */
-    private StreamingChatModel resolveStreamingChatModel(String modelName) {
-        return switch (resolveModelEnum(modelName)) {
+    private StreamingChatModel resolveStreamingChatModel(ModelRef modelRef) {
+        if (modelRef.isCustom()) {
+            return modelInstanceResolver.resolveStreaming(modelRef);
+        }
+        return switch (resolveModelEnum(modelRef.modelName())) {
             case DEEP_SEEK ->
                     SpringContextUtil.getBean("deepseekReasoningStreamingChatModelPrototype", StreamingChatModel.class);
             case GROK ->
@@ -296,10 +329,13 @@ public class AiCodeGeneratorServiceFactory {
     }
 
     /**
-     * 按模型名解析非流式模型；未知模型回退 DeepSeek。
+     * 按模型引用解析非流式模型；未知平台模型回退 DeepSeek。
      */
-    private ChatModel resolveChatModel(String modelName) {
-        return switch (resolveModelEnum(modelName)) {
+    private ChatModel resolveChatModel(ModelRef modelRef) {
+        if (modelRef.isCustom()) {
+            return modelInstanceResolver.resolveChat(modelRef);
+        }
+        return switch (resolveModelEnum(modelRef.modelName())) {
             case DEEP_SEEK -> SpringContextUtil.getBean("deepseekChatModelPrototype", ChatModel.class);
             case GROK -> SpringContextUtil.getBean("grokChatModelPrototype", ChatModel.class);
             case CHAT_GPT -> SpringContextUtil.getBean("chatgptChatModelPrototype", ChatModel.class);
@@ -317,8 +353,8 @@ public class AiCodeGeneratorServiceFactory {
     /**
      * 构建缓存键
      */
-    private String buildCacheKey(long appId, CodeGenTypeEnum codeGenType, String modelName) {
-        return appId + "_" + codeGenType.getValue() + "_" + modelName;
+    private String buildCacheKey(long appId, CodeGenTypeEnum codeGenType, ModelRef modelRef) {
+        return appId + "_" + codeGenType.getValue() + "_" + modelRef.cachePart();
     }
 
 }

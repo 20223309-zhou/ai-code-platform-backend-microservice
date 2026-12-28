@@ -11,6 +11,7 @@ import org.springframework.stereotype.Component;
 
 import java.io.File;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.List;
 import java.util.Set;
 
@@ -44,9 +45,9 @@ public class FileDirReadTool extends BaseTool {
             @ToolMemoryId Long appId
     ) {
         try {
-            String dirPath = normalizePath(relativeDirPath == null ? "" : relativeDirPath);
+            String dirPath = BaseTool.normalizePath(relativeDirPath == null ? "" : relativeDirPath);
             // 获取项目绝对路径
-            Path projectRoot = resolveProjectRootDir(appId);
+            Path projectRoot = BaseTool.resolveProjectRootDir(appId);
             if (projectRoot == null) {
                 return "错误: 找不到应用 " + appId + " 的项目目录";
             }
@@ -122,5 +123,11 @@ public class FileDirReadTool extends BaseTool {
             relativeDirPath = "根目录";
         }
         return String.format("\uD83D\uDCC2[工具调用] %s %s", getDisplayName(), relativeDirPath);
+    }
+
+    @Override
+    public String generateToolSummary(JSONObject arguments) {
+        String path = arguments == null ? null : arguments.getStr("relativeDirPath");
+        return getDisplayName() + " " + (path == null || path.isBlank() ? "根目录" : path);
     }
 }

@@ -15,11 +15,9 @@ import java.util.Map;
 
 /**
  * React（.jsx / .tsx）代码分割器。
- * <p>
- * 与 {@link VueSplitter} 的区别：Vue 单文件组件有 {@code <template>/<script>/<style>}
+ * 与 {@link VueSplitter} 的区别：Vue 单文件组件有 template / script / style 三段
  * 三个固定块，正则切分既准确又自然；React 没有这种结构标记，组件就是普通 JS 函数，
  * 硬按正则切（function / 箭头函数 / HOC 嵌套）很容易切错，反倒破坏语义。
- * <p>
  * 所以策略是：**文件级整块入库**。React 组件通常一个文件一个组件，
  * 整块保留能让检索命中时拿到完整上下文（imports、组件、导出都在）；
  * 只有超过 {@link #WHOLE_FILE_LIMIT} 的大文件才按行硬切，
@@ -68,10 +66,8 @@ public class ReactSplitter implements CodeSplitter {
 
     /**
      * 给每个代码块补一句中文功能描述。
-     * <p>
      * 向量模型是中文的（bge-small-zh），而代码里几乎没有中文，
      * 不补描述的话中文提问基本检索不到 —— 这一步不是锦上添花，是能否召回的关键。
-     * <p>
      * 描述生成失败不影响入库：降级为原文，宁可少一点检索效果，也不能让整个项目入不了库。
      */
     private List<TextSegment> supplementChunk(List<TextSegment> chunks) {

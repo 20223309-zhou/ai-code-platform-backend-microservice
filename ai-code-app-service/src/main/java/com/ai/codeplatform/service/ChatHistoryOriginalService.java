@@ -1,6 +1,7 @@
 package com.ai.codeplatform.service;
 
 import com.mybatisflex.core.service.IService;
+import com.ai.codeplatform.ai.model.entity.AppAttachment;
 import com.ai.codeplatform.ai.model.entity.ChatHistoryOriginal;
 import dev.langchain4j.memory.chat.MessageWindowChatMemory;
 
@@ -43,25 +44,37 @@ public interface ChatHistoryOriginalService extends IService<ChatHistoryOriginal
     boolean deleteByAppId(Long appId);
 
     /**
-     * 将 APP 的对话历史加载到缓存中。
-     * <p>
-     * 按 token 预算回放（见 {@code app.chat-history} 配置），保证语义主线不丢。
+     * 读取某个应用首条用户消息的附件。
      *
-     * @param appId      应用 id
-     * @param chatMemory 对话记忆
-     * @return 实际加载的 record 数
+     * 用于「换方案」：方案阶段是 stateless 的，但换方案时用户不会再上传一次参考图/文档，
+     * 需要按 appId 把首次创建时那批附件取回来，让模型重新"看到"同样的参考。
+     * 只取首条 user 消息：那是应用的原始需求所在的轮次，后续对话里追加的附件不属于初始需求。
+     *
+     * @param appId 应用 ID
+     * @return 附件列表（按创建顺序）；无首条 user 消息或无附件时返回空列表
+     */
+    List<AppAttachment> listFirstUserMessageAttachments(Long appId);
+
+    /**
+     * 将 APP 的对话历史加载到缓存中（推荐）。
+     * 走 {@link com.ai.codeplatform.config.ChatHistoryReplayProperties} 的 token 预算策略，
+     * 保证回放窗口里一定有 user / ai 的语义主线。
+     *
+     * @param appId
+     * @param chatMemory
+     * @return 实际加载的记录数
      */
     int loadOriginalChatHistoryToMemory(Long appId, MessageWindowChatMemory chatMemory);
 
     /**
-     * 将 APP 的对话历史加载到缓存中（可指定本次扫描的记录上限）
+     * 将 APP 的对话历史加载到缓存中。
      *
-     * @param appId     应用 id
-     * @param chatMemory 对话记忆
-     * @param scanLimit  扫描条数上限
-     * @return 实际加载的 record 数
+     * @param appId
+     * @param chatMemory
+     * @param maxCount 扫描窗口上限（记录条数），会与配置的 scanLimit 取较小值
+     * @return 实际加载的记录数
      */
-    int loadOriginalChatHistoryToMemory(Long appId, MessageWindowChatMemory chatMemory, int scanLimit);
+    int loadOriginalChatHistoryToMemory(Long appId, MessageWindowChatMemory chatMemory, int maxCount);
 }
 
 

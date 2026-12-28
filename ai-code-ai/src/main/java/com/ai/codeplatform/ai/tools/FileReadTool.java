@@ -27,9 +27,9 @@ public class FileReadTool extends BaseTool {
             @ToolMemoryId Long appId
     ) {
         try {
-            relativeFilePath = normalizePath(relativeFilePath);
+            relativeFilePath = BaseTool.normalizePath(relativeFilePath);
             Path path = Paths.get(relativeFilePath);
-            Path projectRoot = resolveProjectRootDir(appId);
+            Path projectRoot = BaseTool.resolveProjectRootDir(appId);
             if (projectRoot == null) {
                 return "错误: 找不到应用 " + appId + " 的项目目录";
             }
@@ -59,5 +59,11 @@ public class FileReadTool extends BaseTool {
     public String generateToolExecutedResult(JSONObject arguments) {
         String relativeFilePath = arguments.getStr("relativeFilePath");
         return String.format("\uD83D\uDCC4[工具调用] %s %s", getDisplayName(), relativeFilePath);
+    }
+
+    @Override
+    public String generateToolSummary(JSONObject arguments) {
+        String path = arguments == null ? null : arguments.getStr("relativeFilePath");
+        return path == null || path.isBlank() ? getDisplayName() : getDisplayName() + " " + path;
     }
 }

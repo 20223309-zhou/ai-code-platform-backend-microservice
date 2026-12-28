@@ -18,6 +18,11 @@ server:
     session:
       cookie:
         max-age: 2592000
+  # gzip 压缩（text/event-stream 不在其中，不影响 SSE 流式）
+  compression:
+    enabled: true
+    min-response-size: 1024
+    mime-types: application/json,application/xml,text/html,text/plain,text/css,application/javascript,text/javascript
 # springdoc-openapi
 springdoc:
   group-configs:

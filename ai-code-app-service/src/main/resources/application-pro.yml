@@ -29,7 +29,7 @@ langchain4j:
       grok-api-key: ${GROK_API_KEY:}
       grok-model-name: ${GROK_MODEL_NAME:grok-4.7}
       chatgpt-api-key: ${CHATGPT_API_KEY:}
-      chatgpt-model-name: ${CHATGPT_MODEL_NAME:gpt-6.1-sol}
+      chatgpt-model-name: ${CHATGPT_MODEL_NAME:gpt-6.2-sol}
       max-tokens: 62768
       temperature: 0.7
       log-requests: false
@@ -103,3 +103,8 @@ app:
   # 知识库检索（RAG）总开关。
   rag:
     enabled: ${APP_RAG_ENABLED:true}
+  # 用户自定义模型 API Key 加解密配置
+  model-config:
+    secret-key: ${MODEL_CONFIG_SECRET}
+    allow-http: ${MODEL_CONFIG_ALLOW_HTTP:false}
+    probe-timeout-seconds: ${MODEL_CONFIG_PROBE_TIMEOUT_SECONDS:10}

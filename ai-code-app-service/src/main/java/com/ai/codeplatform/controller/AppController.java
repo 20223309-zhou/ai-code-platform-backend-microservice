@@ -4,32 +4,43 @@ import cn.hutool.core.bean.BeanUtil;
 import cn.hutool.core.io.FileUtil;
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONUtil;
+import com.ai.codeplatform.ai.AiCodeGeneratorServiceFactory;
 import com.ai.codeplatform.ai.AppPlanService;
+import com.ai.codeplatform.ai.model.ModelRef;
 import com.ai.codeplatform.ai.model.plan.AppPlan;
 import com.ai.codeplatform.ai.model.plan.PlanListResult;
 import com.ai.codeplatform.annotation.AuthCheck;
 import com.ai.codeplatform.annotation.LogRecord;
 import com.ai.codeplatform.common.BaseResponse;
+import com.ai.codeplatform.common.BatchDeleteRequest;
 import com.ai.codeplatform.common.DeleteRequest;
 import com.ai.codeplatform.common.ResultUtils;
 import com.ai.codeplatform.constant.AppConstant;
+import com.ai.codeplatform.innerservice.InnerUserService;
 import com.ai.codeplatform.constant.UserConstant;
 import com.ai.codeplatform.exception.BusinessException;
 import com.ai.codeplatform.exception.ErrorCode;
-import com.ai.codeplatform.innerservice.InnerUserService;
+import com.ai.codeplatform.manager.AppResourceCleaner;
 import com.ai.codeplatform.manager.CancelGenerationManager;
 import com.ai.codeplatform.manager.CosManager;
 import com.ai.codeplatform.ai.model.dto.app.*;
 import com.ai.codeplatform.ai.model.entity.User;
+import com.ai.codeplatform.ai.model.entity.UserModelConfig;
 import com.ai.codeplatform.ai.model.enums.ModelEnum;
+import com.ai.codeplatform.ai.model.vo.AppPlanResultVO;
 import com.ai.codeplatform.ai.model.vo.AppVO;
+import com.ai.codeplatform.ai.model.vo.BatchDeleteResultVO;
+import com.ai.codeplatform.ai.model.vo.PlanImageVO;
 import com.ai.codeplatform.Interceptor.RagSwitchHolder;
 import com.ai.codeplatform.ratelimit.annotation.RateLimit;
 import com.ai.codeplatform.ratelimit.enums.RateLimitType;
-import com.ai.codeplatform.service.AppService;
-import com.ai.codeplatform.service.ProjectDownloadService;
+import com.ai.codeplatform.service.*;
+import com.ai.codeplatform.utils.TextAttachmentUtils;
 import com.mybatisflex.core.paginate.Page;
 import com.mybatisflex.core.query.QueryWrapper;
+import dev.langchain4j.data.message.Content;
+import dev.langchain4j.data.message.ImageContent;
+import dev.langchain4j.data.message.TextContent;
 import jakarta.annotation.Resource;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -40,13 +51,22 @@ import org.springframework.http.MediaType;
 import org.springframework.http.codec.ServerSentEvent;
 import org.springframework.web.bind.annotation.*;
 import com.ai.codeplatform.ai.model.entity.App;
+import com.ai.codeplatform.ai.model.entity.AppAttachment;
+import com.ai.codeplatform.ai.model.entity.ChatHistory;
+import com.ai.codeplatform.ai.model.entity.ChatHistoryOriginal;
+import com.ai.codeplatform.ai.model.enums.ChatHistoryMessageTypeEnum;
+import com.ai.codeplatform.service.ChatHistoryService;
+import com.ai.codeplatform.service.ChatHistoryOriginalService;
+import dev.langchain4j.store.memory.chat.ChatMemoryStore;
 import org.springframework.web.multipart.MultipartFile;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -62,10 +82,23 @@ import java.util.stream.Collectors;
 @RestController
 @RequestMapping("/app")
 public class AppController {
+    private static final ThreadLocal<Boolean> threadLocal = new ThreadLocal<>();
 
-    /** 换方案时最多带几个"已看过"的方案标题给模型，太多会挤占 prompt 且容易让它混乱 */
+    /**
+     * 换方案时最多带几个"已看过"的方案给模型，太多会挤占 prompt 且容易让它混乱
+     */
     private static final int MAX_EXCLUDE_TITLES = 8;
 
+    /**
+     * 单条「需避开的方向」最大长度。
+     *
+     * 前端会把标题连同布局/设计意图一起传进来（形如「卡片流式（布局：单列滚动；意图：移动优先）」），
+     * 只给标题时模型不知道要避开的是哪种结构，只能靠猜；但整段不设上限又会挤占 prompt。
+     */
+    private static final int MAX_EXCLUDE_ENTRY_CHARS = 160;
+
+    /** 方案阶段拼接「参考文档」的最大字符数：方案只需知道产品/模块轮廓，全文会撑爆上下文 */
+    private static final int MAX_PLAN_DOC_CHARS = 6000;
     /**
      * 整句只有寒暄或乱敲，没有任何页面需求。
      * 只在整个输入完全匹配时生效，「你好，帮我做个官网」这类带需求的表述仍然走模型。
@@ -77,8 +110,9 @@ public class AppController {
     @Resource
     private AppService appService;
 
+
     @Resource
-    private InnerUserService userService;
+    private UserModelConfigService userModelConfigService;
 
     @Resource
     private ProjectDownloadService projectDownloadService;
@@ -91,6 +125,21 @@ public class AppController {
 
     @Resource
     private AppPlanService appPlanService;
+
+    @Resource
+    private ChatHistoryOriginalService chatHistoryOriginalService;
+
+    @Resource
+    private ChatHistoryService chatHistoryService;
+
+    @Resource
+    private ChatMemoryStore chatMemoryStore;
+
+    @Resource
+    private AiCodeGeneratorServiceFactory aiCodeGeneratorServiceFactory;
+
+    @Resource
+    private AppResourceCleaner appResourceCleaner;
 
     /**
      * 下载应用代码
@@ -134,31 +183,6 @@ public class AppController {
     }
 
     /**
-     * 获取模型列表
-     *
-     * @return 模型列表
-     */
-    @AuthCheck(mustRole = UserConstant.DEFAULT_ROLE)
-    @GetMapping("/model/list")
-    public BaseResponse<Map<String,Object>> modelList(){
-        Map<String, Object> modelMap = new HashMap<>();
-        ModelEnum grok = ModelEnum.getEnumByProvider("grok");
-        ModelEnum deepseek = ModelEnum.getEnumByProvider("deepseek");
-        ModelEnum chatgpt = ModelEnum.getEnumByProvider("chatgpt");
-        // 将模型信息添加到 map 中（default 为布尔值，标识默认模型）
-        if (deepseek != null) {
-            modelMap.put("deepseek", Map.<String, Object>of("modelName", deepseek.getModelName(), "label", deepseek.getLabel(), "default", true));
-        }
-        if (grok != null) {
-            modelMap.put("grok", Map.<String, Object>of("modelName", grok.getModelName(), "label", grok.getLabel(), "default", false));
-        }
-        if (chatgpt != null) {
-            modelMap.put("chatgpt", Map.<String, Object>of("modelName", chatgpt.getModelName(), "label", chatgpt.getLabel(), "default", false));
-        }
-        return ResultUtils.success(modelMap);
-    }
-
-    /**
      * 创建应用
      *
      * @param appAddRequest 创建应用请求
@@ -184,37 +208,68 @@ public class AppController {
 
     /**
      * 生成设计方案（创建应用前的方案预选）。
-     * 与 {@link #addApp} 刻意分离：这一步只产出方案，**不创建应用、不扣额度、不写任何文件**。
      * 前端拿到方案后让用户选择或自定义，选择结果拼进 prompt，再走 /add + /chat/gen/code。
-     * 这样做的原因：把「方案确认」做成两个独立的 HTTP 请求，状态天然无状态，
      * 用户关掉页面再回来也不会卡在半截的 SSE 连接上。
      *
-     * @param appPlanRequest 应用描述
      * @return 方案列表
      */
     @AuthCheck(mustRole = UserConstant.DEFAULT_ROLE)
     @RateLimit(limitType = RateLimitType.USER, rate = 20, rateInterval = 60, message = "方案生成过于频繁，请稍后再试")
-    @PostMapping("/chat/plan")
-    public BaseResponse<PlanListResult> generateAppPlan(@RequestBody AppPlanRequest appPlanRequest) {
-        if (appPlanRequest == null || StrUtil.isBlank(appPlanRequest.getInitPrompt())) {
+    @PostMapping(value = "/chat/plan", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public BaseResponse<AppPlanResultVO> generateAppPlan(@RequestParam String initPrompt,
+                                                         @RequestParam(required = false) Long appId,
+                                                         @RequestParam(required = false) List<String> excludeTitles,
+                                                         @RequestPart(value = "files", required = false) MultipartFile[] files,
+                                                         HttpServletRequest request) {
+        if (StrUtil.isBlank(initPrompt)) {
             throw new BusinessException(ErrorCode.PARAMS_ERROR, "应用描述不能为空");
         }
+        User loginUser = InnerUserService.getLoginUser(request);
+        // 换方案场景：前端不会再上传一次参考图/文档，按 appId 把首次创建时那批附件取回来。
+        // 必须是本人的应用，否则会借道读取他人上传的文档内容。
+        List<AppAttachment> inheritedAttachments = loadInheritedAttachments(appId, loginUser);
+        boolean hasFiles = files != null && files.length > 0;
+        boolean hasInherited = !inheritedAttachments.isEmpty();
         // 纯问候/测试输入不必打扰模型：直接按「与页面无关」返回，前端会弹确认而不是方案选择
-        PlanListResult smallTalk = buildSmallTalkResult(appPlanRequest.getInitPrompt());
-        if (smallTalk != null) {
-            return ResultUtils.success(smallTalk);
+        // 注意：带附件（含换方案继承的附件）时不短路，用户可能上传了参考图/文档，交给模型判断
+        if (!hasFiles && !hasInherited) {
+            AppPlanResultVO smallTalk = buildSmallTalkResult(initPrompt);
+            if (smallTalk != null) {
+                return ResultUtils.success(smallTalk);
+            }
         }
         PlanListResult result;
+        List<PlanImageVO> planImages;
         try {
-            result = appPlanService.generatePlans(buildPlanPrompt(appPlanRequest));
+            // 附件处理：图片先落 COS 拿 URL（供多模态 + 生成阶段复用），文本解码后截断进提示词
+            List<Content> contents = new ArrayList<>();
+            contents.add(new TextContent(buildPlanPrompt(initPrompt, excludeTitles, files, inheritedAttachments)));
+            planImages = new ArrayList<>();
+            if (hasFiles) {
+                for (MultipartFile file : files) {
+                    if (isPlanImage(file)) {
+                        // 图片 → 上传 COS，得到 URL，放进多模态消息给模型看
+                        String url = cosManager.putUserImage(loginUser.getId(), file, "plan_photo/" + loginUser.getId());
+                        contents.add(new ImageContent(url));
+                        planImages.add(new PlanImageVO(url, file.getOriginalFilename()));
+                    }
+                }
+            }
+            // 继承的图片直接引用已有 COS 地址：它们已经是长期对象（chat_photo/），不需要再传一次
+            for (AppAttachment attachment : inheritedAttachments) {
+                if ("image".equals(attachment.getFileType()) && StrUtil.isNotBlank(attachment.getUrl())) {
+                    contents.add(new ImageContent(attachment.getUrl()));
+                }
+            }
+            result = appPlanService.generatePlans(contents);
         } catch (Exception e) {
             // 方案预选是增强能力，失败不能让用户卡住：返回空方案，前端会直接进入生成流程
             log.warn("方案生成失败，降级为直接生成。prompt: {}, 原因: {}",
-                    StrUtil.maxLength(appPlanRequest.getInitPrompt(), 100), e.toString());
-            return ResultUtils.success(new PlanListResult());
+                    StrUtil.maxLength(initPrompt, 100), e.toString());
+            return ResultUtils.success(new AppPlanResultVO());
         }
         if (result == null || result.getPlans() == null || result.getPlans().isEmpty()) {
-            return ResultUtils.success(new PlanListResult());
+            return ResultUtils.success(new AppPlanResultVO());
         }
         // 需求已明确、或压根不是前端需求时，只保留一个方案，避免出现"伪选择"
         boolean skipChoice = Boolean.TRUE.equals(result.getRecommendSkip())
@@ -222,32 +277,154 @@ public class AppController {
         if (skipChoice && result.getPlans().size() > 1) {
             result.setPlans(result.getPlans().subList(0, 1));
         }
-        return ResultUtils.success(result);
+        // 组装响应：方案 + 方案阶段已上传的参考图（供生成阶段复用 URL）
+        AppPlanResultVO vo = new AppPlanResultVO();
+        vo.setPlans(result.getPlans());
+        vo.setRecommendSkip(result.getRecommendSkip());
+        vo.setIrrelevant(result.getIrrelevant());
+        vo.setHint(result.getHint());
+        vo.setImages(planImages.isEmpty() ? null : planImages);
+        return ResultUtils.success(vo);
+    }
+
+    /** 方案阶段的图片判定：contentType 为 image 即视为图片 */
+    private boolean isPlanImage(MultipartFile file) {
+        String ct = file.getContentType();
+        return ct != null && ct.startsWith("image/");
     }
 
     /**
-     * 把「已看过的方案」拼进给模型的用户消息。
-     * 不做成 {@code AppPlanService} 的第二个参数，是因为 langchain4j 对参数 ≥ 2 的方法
-     * 要求每个参数都带 {@code @UserMessage/@V/@MemoryId} 之类注解，为一个纯文本约束
-     * 去改接口签名并不划算。
+     * 换方案时取回首次创建时那批附件。
+     *
+     * 为什么需要：/chat/plan 是 stateless 的，但换方案时前端手里的 File 早已丢弃，
+     * 用户也不会重新上传。若不取回，提示词里「根据我上传的 md 文档和图片配色」就是悬空引用，
+     * 模型既看不到文档也看不到配色，只能瞎猜。
+     *
+     * 只取首条 user 消息的附件：那是应用原始需求所在的轮次，后续对话追加的附件不属于初始需求。
+     *
+     * @param appId     传入的应用 ID；首次创建方案时为 null
+     * @param loginUser 当前登录用户，用于归属校验
+     * @return 首条用户消息的附件；无 appId、非本人应用、或该应用无附件时返回空列表
      */
-    private String buildPlanPrompt(AppPlanRequest appPlanRequest) {
-        String prompt = appPlanRequest.getInitPrompt().trim();
-        List<String> excludeTitles = appPlanRequest.getExcludeTitles();
-        if (excludeTitles == null || excludeTitles.isEmpty()) {
-            return prompt;
+    private List<AppAttachment> loadInheritedAttachments(Long appId, User loginUser) {
+        if (appId == null || appId <= 0) {
+            return List.of();
         }
-        String joined = excludeTitles.stream()
-                .filter(StrUtil::isNotBlank)
-                .map(String::trim)
-                .distinct()
-                .limit(MAX_EXCLUDE_TITLES)
-                .collect(Collectors.joining("、"));
-        if (StrUtil.isBlank(joined)) {
-            return prompt;
+        App app = appService.getById(appId);
+        if (app == null) {
+            // 静默忽略：换方案拿不到附件只是方案质量下降，不该让整个请求失败
+            log.warn("换方案：应用不存在，跳过附件继承，appId: {}", appId);
+            return List.of();
         }
-        return prompt + "\n\n【本次需避开的方向】\n" + joined
-                + "\n以上方向用户已经看过或已经采用过，请给出布局结构与交互模式明显不同的新方案。";
+        if (!app.getUserId().equals(loginUser.getId())
+                && !UserConstant.ADMIN_ROLE.equals(loginUser.getUserRole())) {
+            // 明确报错而不是静默忽略：这是越权访问他人附件，必须让调用方知道
+            throw new BusinessException(ErrorCode.NO_AUTH_ERROR, "无权访问该应用的附件");
+        }
+        List<AppAttachment> attachments = chatHistoryOriginalService.listFirstUserMessageAttachments(appId);
+        if (attachments.isEmpty()) {
+            return List.of();
+        }
+        log.info("换方案：继承首条消息的附件 {} 个，appId: {}", attachments.size(), appId);
+        return attachments;
+    }
+
+    /**
+     * 构建方案阶段的用户提示词。
+     *
+     * 拼三部分：已看过的方案方向、上传/继承的参考文档（截断）、以及让模型知道还有几张参考图。
+     * 文档要截断：方案阶段只需要知道大致是什么产品、有哪些模块，不需要全文保真，
+     * 全量拼入会把上下文撑爆（见 MAX_PLAN_DOC_CHARS）。
+     *
+     * @param initPrompt           用户原始描述
+     * @param excludeTitles        已看过的方案标题（换方案时传）
+     * @param files                本次上传的附件（只取文本附件，图片另走多模态）
+     * @param inheritedAttachments 换方案时从首条消息继承的附件（文本截断拼接，图片另走多模态）
+     */
+    private String buildPlanPrompt(String initPrompt, List<String> excludeTitles,
+                                   MultipartFile[] files, List<AppAttachment> inheritedAttachments) {
+        String prompt = initPrompt.trim();
+        // 1. 避开已看过的方向：同时给标题和该方案的结构描述，否则模型只知道"不要仪表盘式"，
+        //    却不知道要避开的是哪种布局，容易换个名字给出同一套结构。
+        if (excludeTitles != null && !excludeTitles.isEmpty()) {
+            String joined = excludeTitles.stream()
+                    .filter(StrUtil::isNotBlank)
+                    .map(String::trim)
+                    .map(entry -> StrUtil.maxLength(entry, MAX_EXCLUDE_ENTRY_CHARS))
+                    .distinct()
+                    .limit(MAX_EXCLUDE_TITLES)
+                    .collect(Collectors.joining("\n- "));
+            if (StrUtil.isNotBlank(joined)) {
+                prompt = prompt + "\n\n【本次需避开的方向】\n- " + joined
+                        + "\n以上方向用户已经看过或已经采用过，请给出布局结构与交互模式明显不同的新方案。"
+                        + "\n判断标准：把两个方案的配色都换成同一种，仍能一眼看出结构不同，才算真正避开。";
+            }
+        }
+        // 2. 参考文档：本次上传的 + 换方案继承的，合计不超过 MAX_PLAN_DOC_CHARS
+        StringBuilder docSection = new StringBuilder();
+        int[] remaining = {MAX_PLAN_DOC_CHARS};
+        if (files != null && files.length > 0) {
+            for (MultipartFile file : files) {
+                if (remaining[0] <= 0) {
+                    break;
+                }
+                if (!TextAttachmentUtils.isTextFile(file)) {
+                    continue;
+                }
+                appendDocSection(docSection, remaining,
+                        file.getOriginalFilename() != null ? file.getOriginalFilename() : "参考文档",
+                        TextAttachmentUtils.readText(file));
+            }
+        }
+        if (inheritedAttachments != null && !inheritedAttachments.isEmpty()) {
+            for (AppAttachment attachment : inheritedAttachments) {
+                if (remaining[0] <= 0) {
+                    break;
+                }
+                // 图片不拼正文，它由调用方以 ImageContent 送进多模态消息
+                if ("image".equals(attachment.getFileType())) {
+                    continue;
+                }
+                appendDocSection(docSection, remaining,
+                        StrUtil.isNotBlank(attachment.getFileName()) ? attachment.getFileName() : "参考文档",
+                        attachment.getContent());
+            }
+        }
+        if (docSection.length() > 0) {
+            prompt = prompt + docSection;
+        }
+        // 3. 明确告诉模型本次有几张参考图：它看不到图的数量信息时，
+        //    容易在方案里忽略"按图片配色"这条要求
+        List<AppAttachment> images = inheritedAttachments == null ? List.of()
+                : inheritedAttachments.stream()
+                .filter(a -> "image".equals(a.getFileType()))
+                .toList();
+        if (!images.isEmpty()) {
+            prompt = prompt + "\n\n【本次参考图】用户提供了 " + images.size()
+                    + " 张参考图，配色与视觉风格必须与之一致。";
+        }
+        return prompt;
+    }
+
+    /**
+     * 追加一段参考文档，按剩余额度截断。
+     *
+     * @param docSection 文档段落缓冲
+     * @param remaining  剩余可用字符数（单元素数组，便于在方法内扣减）
+     * @param name       展示用文档名
+     * @param text       文档正文
+     */
+    private void appendDocSection(StringBuilder docSection, int[] remaining, String name, String text) {
+        if (StrUtil.isBlank(text) || remaining[0] <= 0) {
+            return;
+        }
+        if (text.length() > remaining[0]) {
+            text = text.substring(0, remaining[0]) + "\n...(文档过长，已截断)";
+            remaining[0] = 0;
+        } else {
+            remaining[0] -= text.length();
+        }
+        docSection.append("\n\n【用户上传的参考文档：").append(name).append("】\n").append(text);
     }
 
     /**
@@ -256,7 +433,7 @@ public class AppController {
      * @param initPrompt 用户原始描述
      * @return 直接可返回的「与页面无关」结果，或 null
      */
-    private PlanListResult buildSmallTalkResult(String initPrompt) {
+    private AppPlanResultVO buildSmallTalkResult(String initPrompt) {
         String text = StrUtil.trim(initPrompt);
         if (StrUtil.isBlank(text) || !SMALL_TALK_PATTERN.matcher(text).matches()) {
             return null;
@@ -270,7 +447,7 @@ public class AppController {
         plan.setTags(List.of("非页面需求"));
         plan.setRecommended(true);
 
-        PlanListResult result = new PlanListResult();
+        AppPlanResultVO result = new AppPlanResultVO();
         result.setPlans(List.of(plan));
         // 两个标记都给上：前端据此弹「不是网页需求」的确认框，而不是方案选择框
         result.setRecommendSkip(true);
@@ -282,7 +459,7 @@ public class AppController {
 
     /**
      * 换方案：清空当前应用的生成产物，让下一轮从零开始。
-     * 只删 {@code code_output} 下的工作目录，<b>不动 code_deploy</b> —— 已部署的线上版本
+     * 只删 {@code code_output} 下的工作目录，不动 code_deploy —— 已部署的线上版本
      * 删掉就是站点直接 404，而用户只是想换个方向重做，并没打算把应用下线。
      * 目录名由 {@code codeGenType + "_" + appId} 派生，不接受客户端传路径；
      * 另外再做一次 canonicalPath 校验，防止拼接结果意外越出工作区。
@@ -301,7 +478,32 @@ public class AppController {
             throw new BusinessException(ErrorCode.NO_AUTH_ERROR);
         }
 
-        // 2. 清掉这个应用的所有生成目录
+        // 2. 重置对话上下文：先停掉可能仍在跑的旧生成，再清历史与 Redis 记忆
+        //    注意：保留 chat_history_original 的首条 user 消息作为附件继承锚点，
+        //    loadInheritedAttachments 依赖它按 chatHistoryOriginalId 找回首轮参考图/文档；
+        //    app.initPrompt 存在 app 表，不受影响，换方案仍能基于第一条提示词生成。
+        cancelGenerationManager.cancel(appId);
+        chatHistoryService.remove(QueryWrapper.create().eq(ChatHistory::getAppId, appId));
+        List<ChatHistoryOriginal> anchors = chatHistoryOriginalService.list(QueryWrapper.create()
+                .eq(ChatHistoryOriginal::getAppId, appId)
+                .eq(ChatHistoryOriginal::getMessageType, ChatHistoryMessageTypeEnum.USER.getValue())
+                .orderBy(ChatHistoryOriginal::getId, true)
+                .limit(0, 1));
+        Long anchorId = anchors.isEmpty() ? null : anchors.get(0).getId();
+        QueryWrapper originalDelete = QueryWrapper.create().eq(ChatHistoryOriginal::getAppId, appId);
+        if (anchorId != null) {
+            originalDelete.ne(ChatHistoryOriginal::getId, anchorId);
+        }
+        chatHistoryOriginalService.remove(originalDelete);
+        try {
+            chatMemoryStore.deleteMessages(appId);
+        } catch (Exception e) {
+            log.warn("换方案：清除 Redis 对话记忆失败，appId: {}, 原因: {}", appId, e.toString());
+        }
+        aiCodeGeneratorServiceFactory.evictAppCache(appId);
+        log.info("换方案：已清空应用 {} 的对话历史与记忆，保留首条 user 锚点 {}", appId, anchorId);
+
+        // 3. 清掉这个应用的所有生成目录
         //    不按 codeGenType 拼路径：用户可能切换过生成类型（html / multi_file / vue_project），
         //    只清当前类型会留下旧产物，新方案写文件时又撞上旧文件。
         //    目录名固定为 "{类型}_{appId}"，所以按最后一个下划线之后的部分精确匹配 appId。
@@ -335,6 +537,30 @@ public class AppController {
         return ResultUtils.success(true);
     }
 
+    /**
+     * 获取模型列表
+     *
+     * @return 模型列表
+     */
+    @AuthCheck(mustRole = UserConstant.DEFAULT_ROLE)
+    @GetMapping("/model/list")
+    public BaseResponse<Map<String,Object>> modelList(){
+        Map<String, Object> modelMap = new HashMap<>();
+        ModelEnum grok = ModelEnum.getEnumByProvider("grok");
+        ModelEnum deepseek = ModelEnum.getEnumByProvider("deepseek");
+        ModelEnum chatgpt = ModelEnum.getEnumByProvider("chatgpt");
+        // 将模型信息添加到 map 中（default 为布尔值，标识默认模型）
+        if (deepseek != null) {
+            modelMap.put("deepseek", Map.<String, Object>of("modelName", deepseek.getModelName(), "label", deepseek.getLabel(), "default", true));
+        }
+        if (grok != null) {
+            modelMap.put("grok", Map.<String, Object>of("modelName", grok.getModelName(), "label", grok.getLabel(), "default", false));
+        }
+        if (chatgpt != null) {
+            modelMap.put("chatgpt", Map.<String, Object>of("modelName", chatgpt.getModelName(), "label", chatgpt.getLabel(), "default", false));
+        }
+        return ResultUtils.success(modelMap);
+    }
 
     /**
      * 聊天生成代码
@@ -350,30 +576,26 @@ public class AppController {
     public Flux<ServerSentEvent<String>> chatToGenCode(@RequestParam Long appId,
                                                        @RequestParam String message,
                                                        @RequestParam(required = false) String modelName,
+                                                       @RequestParam(required = false) String modelRef,
                                                        @RequestParam(required = false) Boolean useRag,
+                                                       @RequestParam(required = false) List<String> imageUrls,
                                                        @RequestPart(value = "files",required = false)
                                                        MultipartFile[] files,
                                                        HttpServletRequest request) {
         // 保存Rag使用状态
         RagSwitchHolder.set(useRag != null ? useRag : false);
-        // 参数校验：未指定模型时默认使用 DeepSeek（兼容未传 modelName 的调用方）
-        if (StrUtil.isBlank(modelName)) {
-            modelName = ModelEnum.DEEP_SEEK.getModelName();
-        }
-        if (ModelEnum.getEnumByModelName(modelName) == null) {
-            throw new BusinessException(ErrorCode.PARAMS_ERROR, "模型名称无效");
-        }
-        // 参数校验
         if (appId == null || appId <= 0) {
             throw new BusinessException(ErrorCode.PARAMS_ERROR, "应用ID无效");
         }
         if (StrUtil.isBlank(message)) {
             throw new BusinessException(ErrorCode.PARAMS_ERROR, "用户消息不能为空");
         }
-        // 获取当前登录用户
+        // 获取当前登录用户（自定义模型需要校验归属）
         User loginUser = InnerUserService.getLoginUser(request);
-        // 调用服务生成代码（流式）
-        Flux<String> contentFlux = appService.chatToGenCode(appId, message, modelName, loginUser, files);
+        // 解析模型引用：modelRef 优先（platform:<model> / custom:<configId>），未传时兼容旧 modelName 参数
+        ModelRef selectedModel = resolveModelRef(loginUser, modelRef, modelName);
+        // 调用服务生成代码（流式）；imageUrls 为方案阶段已上传、需复用的图片
+        Flux<String> contentFlux = appService.chatToGenCode(appId, message, selectedModel, loginUser, files, imageUrls);
         // 转换为 ServerSentEvent 格式
         return contentFlux
                 .map(chunk -> {
@@ -391,6 +613,32 @@ public class AppController {
                                 .data("")
                                 .build()
                 ));
+    }
+
+    /**
+     * 解析本次生成使用的模型引用。
+     *
+     * - modelRef: {@code platform:<modelName>} 或 {@code custom:<configId>}（推荐，来源明确）；
+     * - 仅传 modelName（旧前端兼容）：按平台模型校验，缺省 DeepSeek；
+     * - 自定义配置必须属于当前登录用户，否则按「配置不存在」处理。
+     */
+    private ModelRef resolveModelRef(User loginUser, String modelRef, String modelName) {
+        if (StrUtil.isNotBlank(modelRef)) {
+            ModelRef parsed = ModelRef.parse(modelRef);
+            if (parsed.isCustom()) {
+                UserModelConfig config = userModelConfigService.getOwned(loginUser.getId(), parsed.configId());
+                return ModelRef.custom(config);
+            }
+            if (ModelEnum.getEnumByModelName(parsed.modelName()) == null) {
+                throw new BusinessException(ErrorCode.PARAMS_ERROR, "模型名称无效");
+            }
+            return parsed;
+        }
+        String effectiveModelName = StrUtil.isBlank(modelName) ? ModelEnum.DEEP_SEEK.getModelName() : modelName;
+        if (ModelEnum.getEnumByModelName(effectiveModelName) == null) {
+            throw new BusinessException(ErrorCode.PARAMS_ERROR, "模型名称无效");
+        }
+        return ModelRef.platform(effectiveModelName);
     }
 
     /**
@@ -484,7 +732,7 @@ public class AppController {
         if (!result) {
             throw new BusinessException(ErrorCode.OPERATION_ERROR, "删除应用失败");
         }
-        // 异步删除应用目录和部署目录
+        // 异步清理应用占用的资源（本地目录、部署目录、COS 封面）
         Thread.ofVirtual().start(() -> cleanupAppResources(oldApp));
         return ResultUtils.success(result);
     }
@@ -548,7 +796,8 @@ public class AppController {
      */
     @Cacheable(
             value = "good_app_page",
-            key = "T(com.ai.codeplatform.utils.CacheKeyUtils).generateKey(#appQueryRequest)"
+            key = "T(com.ai.codeplatform.utils.CacheKeyUtils).generateKey(#appQueryRequest)",
+            condition = "#appQueryRequest.pageNum <= 10"
     )
     @PostMapping("/good/list/page/vo")
     public BaseResponse<Page<AppVO>> listGoodAppVOByPage(@RequestBody AppQueryRequest appQueryRequest) {
@@ -597,9 +846,54 @@ public class AppController {
         if (!result) {
             throw new BusinessException(ErrorCode.OPERATION_ERROR, "应用删除失败");
         }
-        // 异步删除应用目录和部署目录
+        // 异步清理应用占用的资源（本地目录、部署目录、COS 封面）
         Thread.ofVirtual().start(() -> cleanupAppResources(oldApp));
         return ResultUtils.success(result);
+    }
+
+    /**
+     * 管理员批量删除应用
+     * 逐条复用单条管理员删除逻辑：先查快照再逻辑删除，最后异步清理本地目录、部署目录与 COS 封面。
+     * 若存在不存在的应用则整单拒绝，避免静默跳过。
+     *
+     * @return 批量删除结果（总数 / 成功数 / 失败数 / 失败原因）
+     */
+    @CacheEvict(value = "good_app_page", allEntries = true)
+    @LogRecord(description = "管理员批量删除应用")
+    @PostMapping("/admin/delete/batch")
+    @AuthCheck(mustRole = UserConstant.ADMIN_ROLE)
+    public BaseResponse<BatchDeleteResultVO> batchDeleteAppsByAdmin(@RequestBody BatchDeleteRequest request) {
+        if (request == null) {
+            throw new BusinessException(ErrorCode.PARAMS_ERROR, "请求参数不能为空");
+        }
+        List<Long> ids = request.validIds(100);
+        List<App> apps = appService.listByIds(ids);
+        if (apps.size() != ids.size()) {
+            throw new BusinessException(ErrorCode.NOT_FOUND_ERROR, "部分应用不存在，已取消批量删除");
+        }
+        int success = 0;
+        List<String> errors = new ArrayList<>();
+        for (App app : apps) {
+            try {
+                if (appService.removeById(app.getId())) {
+                    success++;
+                    // 清理依赖删除前的快照（codeGenType / deployKey），与单条删除保持一致
+                    Thread.ofVirtual().start(() -> cleanupAppResources(app));
+                } else {
+                    errors.add(app.getId() + ": 删除失败");
+                }
+            } catch (Exception e) {
+                log.error("批量删除应用失败，appId: {}", app.getId(), e);
+                errors.add(app.getId() + ": " + StrUtil.maxLength(e.getMessage(), 160));
+            }
+        }
+        if (success == 0 && !errors.isEmpty()) {
+            throw new BusinessException(ErrorCode.OPERATION_ERROR, "批量删除失败：" + errors.get(0));
+        }
+        if (!errors.isEmpty()) {
+            log.warn("批量删除应用部分失败，成功 {} 条，失败 {} 条：{}", success, errors.size(), errors);
+        }
+        return ResultUtils.success(new BatchDeleteResultVO(ids.size(), success, errors.size(), errors));
     }
 
     /**
@@ -716,49 +1010,13 @@ public class AppController {
         return ResultUtils.success(deployUrl);
     }
 
-    // 清理应用关联资源：本地输出目录、部署目录、COS 上的封面截图
+    /**
+     * 清理应用占用的外部资源：本地输出目录、部署目录、COS 上的封面截图。
+     *
+     * @param app 删除前的应用快照（删完库之后 codeGenType / deployKey 就拿不到了）
+     */
     private void cleanupAppResources(App app) {
-        // 删除本地应用目录
-        String dirName = app.getCodeGenType() + "_" + app.getId();
-        String outputDir = AppConstant.CODE_OUTPUT_ROOT_DIR + File.separator + dirName;
-        boolean exist = FileUtil.exist(new File(outputDir));
-        if (!exist) {
-            log.info("不存在的应用输出目录：{}", outputDir);
-        } else {
-            boolean del = FileUtil.del(outputDir);
-            if (!del) {
-                log.warn("删除应用输出目录失败，应用目录：{}", outputDir);
-            } else {
-                log.info("删除应用输出目录成功，应用目录：{}", outputDir);
-            }
-        }
-        // 删除部署目录
-        if (app.getDeployKey() == null) {
-            log.info("应用未部署，不存在部署密钥,不需要删除部署目录");
-        } else {
-            String deployDir = AppConstant.CODE_DEPLOY_ROOT_DIR + File.separator + app.getDeployKey();
-            boolean isExist = FileUtil.exist(new File(deployDir));
-            if (!isExist) {
-                log.info("不存在的应用部署目录：{}", deployDir);
-            } else {
-                boolean resultDel = FileUtil.del(deployDir);
-                if (!resultDel) {
-                    log.warn("删除应用部署文件失败，部署目录：{}", deployDir);
-                } else {
-                    log.info("删除应用部署文件成功，部署目录：{}", deployDir);
-                }
-            }
-        }
-        // 删除 COS 上的应用封面截图。
-        // cover 存的是 COS 对象 URL，不清理的话会永久残留（对象存储按量计费且无归属）。
-        if (StrUtil.isNotBlank(app.getCover())) {
-            boolean delCover = cosManager.deleteObjectByUrl(app.getCover());
-            if (delCover) {
-                log.info("删除应用封面成功，应用ID：{}", app.getId());
-            } else {
-                log.warn("删除应用封面失败或非本站地址，应用ID：{}，cover：{}", app.getId(), app.getCover());
-            }
-        }
+        appResourceCleaner.cleanup(app);
     }
 
     /**

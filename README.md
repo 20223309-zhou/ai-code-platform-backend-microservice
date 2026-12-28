@@ -8,7 +8,7 @@
 [![MySQL](https://img.shields.io/badge/MySQL-8-4479A1?logo=mysql)](https://www.mysql.com/)
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
-> 基于 LangChain4j 的 AI 代码生成平台，支持自然语言生成 HTML / 多文件 / Vue 工程代码，具备 RAG 知识库检索、
+> 基于 LangChain4j 的 AI 代码生成平台，支持自然语言生成 HTML / 多文件 / Vue / React 工程代码，具备 RAG 知识库检索、
 > Skill 技能按需注入、多模态文件上传、流式输出与实时预览能力。
 > 微服务侧采用 **Spring Cloud Alibaba + OpenFeign + Gateway** 做服务治理与统一入口，**RabbitMQ** 承担日志与截图的异步解耦。
 
@@ -97,10 +97,10 @@ app-service ──[screenshot.topic / screenshot.generate]──▶ screenshot.q
 |---|---|---|---|
 | **ai-code-common** | 工具类、异常体系、常量、安全、COS、限流配置 | JAR | — |
 | **ai-code-model** | Entity / DTO / VO / 枚举 | JAR | — |
-| **ai-code-client** | 跨服务接口契约（**Feign 客户端**） | JAR | — |
+| **ai-code-client** | 跨服务接口契约（**Feign 客户端**，含用户删除时的应用级联清理接口） | JAR | — |
 | **ai-code-ai** | LLM 调度、Function Calling 工具、RAG、提示词 | JAR（**不单独启动**） | — |
-| **ai-code-user-service** | 注册登录、邮箱验证、VIP、额度 | 可运行服务 | 8124 |
-| **ai-code-app-service** | 代码生成编排、对话、模板、统计 | 可运行服务 | 8125 |
+| **ai-code-user-service** | 注册登录、邮箱验证、VIP、额度、用户批量删除 | 可运行服务 | 8124 |
+| **ai-code-app-service** | 代码生成编排、对话、模板、统计、附件、用户自定义模型配置与探测 | 可运行服务 | 8125 |
 | **ai-code-screenshot-service** | 消费 MQ 截图任务，Selenium 渲染后传 COS | 可运行服务 | 8126 |
 | **ai-code-log-service** | 消费 MQ 写日志 + 提供查询 API | 可运行服务 | 8127 |
 | **ai-code-gateway-service** | Spring Cloud Gateway，统一 HTTP 入口 | 可运行服务 | 8100 |
@@ -157,13 +157,15 @@ user-service 收到 /api/user/get/login
 | 路径前缀 | 目标服务 |
 |---|---|
 | `/api/app/**`、`/api/chatHistory/**`、`/api/static/**`、`/api/statistics/**`、`/api/health/**` | `lb://ai-code-app` |
-| `/api/user/**` | `lb://ai-code-user` |
+| `/api/user/model/**`（`order: -1`，优先于 `/api/user/**`） | `lb://ai-code-app` |
+| `/api/user/**`、`/api/point/**`、`/api/announcement/**` | `lb://ai-code-user` |
 | `/api/sysOperationLog/**` | `lb://ai-code-log` |
 
 > `/api/inner/**` 是**服务间内部接口**（Feign 直连 `lb://服务名`），**故意不在网关暴露**。
 >
-> ⚠️ 路径前缀与所在服务必须对应：`chatHistory` / `static` / `statistics` 的 Controller 都在
-> `app-service`，配到 user 上会直接 404。
+> ⚠️ 路径前缀与所在服务必须对应：`chatHistory` / `static` / `statistics` / **用户自定义模型（`/api/user/model/**`）** 的 Controller 都在
+> `app-service`（模型配置需要与模型解析、实例缓存同进程），配到 user 上会直接 404。
+> 网关新增 `/api/user/model/**` 路由必须带 `order: -1`，否则会被 `/api/user/**` 先匹配。
 
 ---
 
@@ -230,7 +232,7 @@ Vue 3.5 / TypeScript 5.8 / Vite 7 / Ant Design Vue / Pinia
 
 | 用途 | 模型 |
 |---|---|
-| 代码生成（可选） | `deepseek-v4.1-flash`（默认）、`grok-4.7`、`gpt-6.1-sol` |
+| 代码生成（可选） | `deepseek-v4.1-flash`（默认）、`grok-4.7`、`gpt-6.2-sol` |
 | 非流式生成 | `deepseek-v4-flash` |
 | 意图路由分类 | `qwen-flash` |
 | 文本嵌入 | BAAI `bge-small-zh-v1.5`（512 维，本地运行） |
@@ -340,12 +342,18 @@ ai-code-screenshot-service / ai-code-gateway-service
 ```sql
 CREATE DATABASE IF NOT EXISTS ai_code_platform DEFAULT CHARSET utf8mb4;
 USE ai_code_platform;
-SOURCE sql/create_table.sql;                    -- 全新建库
-SOURCE sql/2026-10-19_add_user_email.sql;       -- 增量：user 表补 email 字段（老库才需要）
+SOURCE sql/create_table.sql;                    -- 全新建库（核心 9 张表）
+-- 以下增量脚本按日期顺序执行（新库与已有库都需要）：
+SOURCE sql/2026-10-19_add_user_email.sql;       -- user 表补 email 字段
+SOURCE sql/2026-10-29_add_announcement.sql;     -- 公告表
+SOURCE sql/2026-10-29_add_point_system.sql;     -- 积分签到相关表
+SOURCE sql/2026-11-22_add_token_usage.sql;      -- 操作日志增加 modelName / token 用量字段
+SOURCE sql/2026-12-23_add_app_attachment.sql;   -- 附件表（缺失会导致附件上传失败）
+SOURCE sql/2026-12-27_add_user_model_config.sql; -- 用户自定义模型配置表（缺失会导致自定义模型接口报错）
 ```
 
 > 微服务版**不分主从**，所有服务连同一个库。
-> 增量脚本对已执行过的库会报 1060/1061（列/索引已存在），属正常。
+> 建表语句带 `IF NOT EXISTS`，加列语句重复执行会报 1060/1061（列/索引已存在），属正常可忽略。
 
 ### 4. 编译
 
@@ -416,33 +424,39 @@ curl http://localhost:8100/api/user/get/login      # 预期 {"code":40100,"messa
 | COS | `cos.client.{host,secretId,secretKey,region,bucket}` | 头像、聊天图片、应用封面 |
 | 邮件 | `spring.mail.*` + `app.mail.from` | **password 填授权码，不是登录密码**；`from` 必须等于 `username` |
 | 安全 | `GROK_API_KEY`、`CHATGPT_API_KEY` | 使用多模型时需要 |
+| 用户模型密钥 | `app.model-config.secret-key`（env `MODEL_CONFIG_SECRET`） | **生产必填**，加解密用户保存的 API Key；多实例必须一致且上线后不要更换 |
+| 部署域名 | `code.deploy-path` | 已部署应用的访问前缀，需与 nginx `/dist/` 对齐 |
 
 ---
 
 ## 核心功能
 
-### 三种代码生成模式
+### 四种代码生成模式
 
 | 模式 | 说明 |
 |---|---|
 | **HTML 单页** | 单文件输出，CSS/JS 内联 |
 | **多文件项目** | HTML + CSS + JS 分离 |
 | **Vue 工程** | 完整 Vue 3 + Vite 项目，AI 通过工具读写文件并自动构建 |
+| **React 工程** | 完整 React 工程，与 Vue 工程共用工具链与构建流程 |
 
 生成类型在**创建应用时确定**，之后不可切换。
 
 ### AI 能力
 
 - **流式输出**：基于 `TokenStream`，前端 fetch 逐块渲染；支持中途取消（双通道：断连接 + 服务端 cancel 标记）
-- **深度思考**：推理模型的过程单独渲染，可折叠
-- **Function Calling**：文件读写/修改、`SearchImage`（必应搜图）、`GenerateLogoSvg`（Iconify 拼装）、`BuildVueProject`、`Exit`
+- **深度思考按轮次分段**：`thinking` / `ai_response` / `tool` 帧按真实到达顺序合并为有序 `blocks`，思考段仅用于前端展示；正文与分段结构以 `@@ICODE_BLOCKS@@` JSON 信封写入 `chat_history.message`，**不写入 `chat_history_original`**，不污染记忆回放
+- **工具调用结构化**：`tool` 帧 / `tool` 块含 `toolName / status / 摘要 / 可折叠 detail`，前端按工具类型渲染 SVG 图标；超长详情截断到 4000 字符；工具集包括 `readFile / writeFile / modifyFile / deleteFile / readDir / buildVueProject / fetchWebPage / searchImage / generateLogoSvg / activate_skill / read_skill_resource / exit`
 - **自修复构建**：Vue 工程构建失败时把日志回传给模型，由模型改代码后重建
-- **多模态输入**：图片与文本文件作为生成参考
+- **多模态输入与附件留痕**：图片与 txt/md 文档可作为生成参考；附件登记在 `app_attachment` 表（不把正文写进消息），方案阶段支持识图并复用临时图片 URL，换方案时继承首条 user 消息的附件
+- **断点检查点与失败处理**：生成中每 1.5 秒写入同一条 AI 记录；模型侧限流/超时/上游 5xx 脱敏成 `error` 帧并正常结束流，已生成内容与失败原因一并落库；换方案清空历史与记忆但保留首条 user 锚点
 - **会话记忆**：Redis 存储，按 appId 共享，切换模型不丢上下文；历史回放按 token 预算裁剪
+- **用户自定义模型**：`/user/models` 管理 OpenAI 兼容模型（Base URL / API Key / 模型名 / 高级参数白名单），支持代理拉取模型列表、连通性测试与能力探测、API Key 加密存储与 SSRF 防护；生成接口支持 `modelRef`（`platform:<modelName>` / `custom:<configId>`）
 
 ### 管理功能
 
-用户管理（注册登录 / 邮箱验证 / VIP / 额度）、应用管理（创建 / 对话 / 预览 / 下载 / 部署）、
+用户管理（注册登录 / 邮箱验证 / VIP / 额度 / 批量删除，删除用户经 Feign 级联清理其应用与附件）、
+应用管理（创建 / 对话 / 预览 / 下载 / 部署 / 批量删除，删除时清理对话历史、附件与 COS 对象）、
 模板广场、操作日志、数据统计。
 
 ---

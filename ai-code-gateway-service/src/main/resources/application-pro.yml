@@ -15,6 +15,14 @@ spring:
               predicates:
                 - Path=/api/app/**,/api/chatHistory/**,/api/static/**,/api/statistics/**,/api/health/**
 
+            # 用户自定义模型配置由 app-service 提供（需要与模型解析、实例缓存同进程）
+            # 必须放在 /api/user/** 之前，否则会被用户服务优先匹配
+            - id: ai-code-user-model
+              uri: lb://ai-code-app
+              order: -1
+              predicates:
+                - Path=/api/user/model/**
+
             # user-service 只提供 /user
             - id: ai-code-user-service
               uri: lb://ai-code-user
